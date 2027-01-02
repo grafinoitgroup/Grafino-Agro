@@ -4050,6 +4050,11 @@ app.post('/api/cash-shift/reopen', requireAuth(db), requirePermission('pos'), (r
 });
 
 
+// Return JSON 404 for unmatched /api/* routes instead of falling through to SPA HTML
+app.all('/api/*', (_req, res) => {
+  res.status(404).json({ error: 'API route not found.' });
+});
+
 // JSON API error handler
 app.use('/api', (err: unknown, _req: Request, res: Response, _next: NextFunction) => {
   if (err instanceof ApiError) {

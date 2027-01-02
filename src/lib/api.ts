@@ -34,27 +34,35 @@ import {
 
 // Session token lives strictly in JS memory (never persisted to localStorage / sessionStorage)
 let authToken: string | null = null;
-// Once a non-Electron host returns 404/405/501/HTML on an /api/* probe, avoid repeating doomed requests
-let staticHostNoApi = false;
+// Time-bounded cooldown after a non-Electron host returns 405/501/HTML on an /api/* probe
+// so a single transient glitch, timeout, 404, or cold-start 502 never permanently kills live API calls.
+const STATIC_HOST_COOLDOWN_MS = 15_000;
+let staticHostNoApiUntil = 0;
 
 function isElectronBackend(): boolean {
   return typeof window !== 'undefined' && Boolean(window.grafinoDesktop?.isDesktop);
 }
 
 export function isStaticNoApiHost(): boolean {
-  return isNativePlatform() || (!isElectronBackend() && staticHostNoApi);
+  return isNativePlatform() || (!isElectronBackend() && Date.now() < staticHostNoApiUntil);
 }
 
 export function markStaticNoApiHost(): void {
   if (!isElectronBackend()) {
-    staticHostNoApi = true;
+    staticHostNoApiUntil = Date.now() + STATIC_HOST_COOLDOWN_MS;
   }
 }
 
 export function resetStaticNoApiHost(): void {
   if (!isNativePlatform()) {
-    staticHostNoApi = false;
+    staticHostNoApiUntil = 0;
   }
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('online', () => {
+    resetStaticNoApiHost();
+  });
 }
 
 export function setAuthToken(token: string | null): void {
@@ -161,9 +169,6 @@ async function request<T>(
       ...(controller ? { signal: controller.signal } : {}),
     });
   } catch (err) {
-    if (url.startsWith('/api/')) {
-      markStaticNoApiHost();
-    }
     const isAbort = err instanceof Error && err.name === 'AbortError';
     const isBrowserOffline = typeof navigator !== 'undefined' && !navigator.onLine;
     const codeLabel = isAbort ? 'TIMEOUT' : isBrowserOffline ? 'OFFLINE' : 'CORS/NETWORK';
@@ -194,10 +199,16 @@ async function request<T>(
     }
   }
 
+  if (url.startsWith('/api/') && parsedOk && !looksHtml) {
+    resetStaticNoApiHost();
+  }
+
   if (!res.ok) {
     const isGatewayDown = res.status === 502 || res.status === 503 || res.status === 504;
     const isStaticHost = res.status === 404 || res.status === 405 || res.status === 501;
-    if ((isStaticHost || isGatewayDown) && url.startsWith('/api/')) {
+    // Only set the short cooldown for definitive static-host method errors (405/501),
+    // never for transient 502/503/504 cold starts or single-resource 404s.
+    if ((res.status === 405 || res.status === 501) && url.startsWith('/api/')) {
       markStaticNoApiHost();
     }
     const message =
@@ -245,7 +256,7 @@ export async function fetchPublicCatalog(): Promise<{ data: PublicCatalogRespons
     });
   }
   try {
-    const data = await request<PublicCatalogResponse>('/api/catalog/public', {}, undefined, 8000);
+    const data = await request<PublicCatalogResponse>('/api/catalog/public', {}, undefined, 15000);
     if (!data || !data.shop || !Array.isArray(data.products)) {
       throw new ApiClientError('Invalid catalog response from server.', 0, true, {
         endpoint: '/api/catalog/public',
@@ -274,6 +285,7 @@ export async function loginWithPin(
   username: string,
   pin: string
 ): Promise<{ token: string; user: SafeUser; expiresAt: number }> {
+  resetStaticNoApiHost();
   if (isStaticNoApiHost()) {
     throw new ApiClientError('Running in local/offline mode (no live backend API on this host).', 0, true, {
       endpoint: '/api/auth/login',
