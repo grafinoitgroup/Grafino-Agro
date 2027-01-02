@@ -1,0 +1,58 @@
+name: Build Windows Desktop Installer (.exe)
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24 (supports built-in node:sqlite)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Setup Bun (matches repo bun.lock)
+        uses: oven-sh/setup-bun@v2
+
+      - name: Cache Bun packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-bun-
+
+      - name: Install project dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Install Electron & electron-builder tooling (build-time only)
+        run: bun add --no-save -d electron@35.2.0 electron-builder@25.1.8
+
+      - name: Ensure Electron binary is downloaded
+        run: node node_modules/electron/install.js
+
+      - name: Build frontend, backend bundle, and Electron entry
+        run: |
+          npm run build
+          npm run build:server
+          npm run build:electron
+
+      - name: Build Windows NSIS installer (.exe)
+        run: npx electron-builder --win --x64 --publish never
+
+      - name: Upload Windows installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Grafino-Pesticide-Software-Windows-Installer
+          path: release/*.exe
+          if-no-files-found: error

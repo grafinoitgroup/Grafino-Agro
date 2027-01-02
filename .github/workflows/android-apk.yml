@@ -1,0 +1,66 @@
+name: Build Android APK (Capacitor)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+jobs:
+  build-android-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Setup Java 21 (required by Capacitor Android / Gradle)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'cmdline-tools;latest platform-tools platforms;android-35 build-tools;35.0.0'
+
+      - name: Setup Bun (matches repo bun.lock)
+        if: hashFiles('package-lock.json') == '' && (hashFiles('bun.lock') != '' || hashFiles('bun.lockb') != '')
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install dependencies (Bun)
+        if: hashFiles('package-lock.json') == '' && (hashFiles('bun.lock') != '' || hashFiles('bun.lockb') != '')
+        run: bun install --frozen-lockfile
+
+      - name: Install dependencies (npm)
+        if: hashFiles('package-lock.json') != ''
+        run: npm ci
+
+      - name: Build web assets (dist/)
+        run: npm run build
+
+      - name: Ensure Capacitor Android platform exists
+        run: |
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+
+      - name: Build Debug APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Upload Debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Grafino-Agro-Android-Debug-APK
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error

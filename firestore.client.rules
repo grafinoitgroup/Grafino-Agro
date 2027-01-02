@@ -1,0 +1,259 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // -----------------------------------------------------------------------
+    // CLIENT (BYOF - BRING YOUR OWN FIREBASE) OPERATIONAL DATA-PLANE RULES
+    // Authenticated tenant staff ONLY. Protects all 18 operational collections
+    // in grafino-agro plus snapshots & sync_logs, with ledger integrity guards.
+    // -----------------------------------------------------------------------
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(val) {
+      return val is string && val.matches('^[a-zA-Z0-9_\\-]{2,120}$');
+    }
+
+    function memberPath(shopId) {
+      return /databases/$(database)/documents/shops/$(shopId)/members/$(request.auth.uid);
+    }
+
+    function isTenantStaff(shopId) {
+      return isSignedIn()
+        && isValidId(shopId)
+        && exists(memberPath(shopId))
+        && get(memberPath(shopId)).data.get('isActive', true) != false
+        && get(memberPath(shopId)).data.get('active', true) != false;
+    }
+
+    function hasTenantRole(shopId, allowedRoles) {
+      return isTenantStaff(shopId)
+        && get(memberPath(shopId)).data.get('role', '') in allowedRoles;
+    }
+
+    function hasNoSecretFields(data) {
+      return !('geminiApiKey' in data)
+        && !('developerSecret' in data)
+        && !('privateKey' in data)
+        && !('serviceAccount' in data)
+        && !('pinHash' in data);
+    }
+
+    function isValidIdempotencyKey(data) {
+      return !('idempotency_key' in data)
+        || (data.idempotency_key is string
+          && data.idempotency_key.size() >= 1
+          && data.idempotency_key.size() <= 140);
+    }
+
+    // Block secret collections anywhere in the database
+    match /{document=**}/secrets/{secretId} {
+      allow read, write: if false;
+    }
+    match /dev_secrets/{docId} {
+      allow read, write: if false;
+    }
+    match /ai_keys/{docId} {
+      allow read, write: if false;
+    }
+
+    match /shops/{shopId} {
+      allow get: if isValidId(shopId) && isSignedIn() && (
+        isTenantStaff(shopId)
+        || resource == null
+        || ('ownerUid' in resource.data && resource.data.ownerUid == request.auth.uid)
+      );
+      allow list: if false;
+      allow create: if isSignedIn()
+        && isValidId(shopId)
+        && request.resource.data.ownerUid == request.auth.uid
+        && hasNoSecretFields(request.resource.data);
+      allow update: if isValidId(shopId)
+        && hasTenantRole(shopId, ['Owner', 'Manager'])
+        && ('ownerUid' in resource.data && request.resource.data.ownerUid == resource.data.ownerUid)
+        && hasNoSecretFields(request.resource.data);
+      allow delete: if false;
+
+      // Staff membership RBAC gate
+      match /members/{uid} {
+        allow read: if isSignedIn() && isValidId(shopId) && (request.auth.uid == uid || isTenantStaff(shopId));
+        allow create: if isSignedIn() && isValidId(shopId) && (
+          (request.auth.uid == uid
+            && 'ownerUid' in getAfter(/databases/$(database)/documents/shops/$(shopId)).data
+            && getAfter(/databases/$(database)/documents/shops/$(shopId)).data.ownerUid == uid
+            && request.resource.data.role == 'Owner')
+          || hasTenantRole(shopId, ['Owner'])
+        );
+        allow update, delete: if isSignedIn() && isValidId(shopId) && hasTenantRole(shopId, ['Owner']);
+      }
+
+      // 1-2: Staff directory & role permission matrices
+      match /users/{docId} {
+        allow read: if isTenantStaff(shopId);
+        allow create, update, delete: if isSignedIn()
+          && hasTenantRole(shopId, ['Owner', 'Manager'])
+          && hasNoSecretFields(request.resource.data);
+      }
+      match /roles_permissions/{docId} {
+        allow read: if isTenantStaff(shopId);
+        allow create, update, delete: if isSignedIn()
+          && hasTenantRole(shopId, ['Owner'])
+          && hasNoSecretFields(request.resource.data);
+      }
+
+      // 3-6: Accounts, policies, stores, categories
+      match /accounts/{docId} {
+        allow read: if isTenantStaff(shopId);
+        allow create, update: if isTenantStaff(shopId)
+          && hasNoSecretFields(request.resource.data)
+          && isValidIdempotencyKey(request.resource.data)
+          && request.resource.data.keys().size() <= 45;
+        allow delete: if isSignedIn() && hasTenantRole(shopId, ['Owner', 'Manager']);
+      }
+      match /policies/{docId} {
+        allow read: if isTenantStaff(shopId);
+        allow create, update, delete: if isSignedIn()
+          && hasTenantRole(shopId, ['Owner', 'Manager'])
+          && hasNoSecretFields(request.resource.data);
+      }
+      match /stores/{docId} {
+        allow read: if isTenantStaff(shopId);
+        allow create, update, delete: if isSignedIn()
+          && hasTenantRole(shopId, ['Owner', 'Manager'])
+          && hasNoSecretFields(request.resource.data);
+      }
+      match /categories/{docId} {
+        allow read: if isTenantStaff(shopId);
+        allow create, update, delete: if isSignedIn()
+          && hasTenantRole(shopId, ['Owner', 'Manager', 'Storekeeper'])
+          && hasNoSecretFields(request.resource.data);
+      }
+
+      // 7-9: Products, batches & immutable stock movements
+      match /products/{docId} {
+        allow read: if isTenantStaff(shopId);
+        allow create, update: if isTenantStaff(shopId)
+          && hasNoSecretFields(request.resource.data)
+          && isValidIdempotencyKey(request.resource.data)
+          && request.resource.data.keys().size() <= 50;
+        allow delete: if isSignedIn() && hasTenantRole(shopId, ['Owner']);
+      }
+      match /batches/{docId} {
+        allow read: if isTenantStaff(shopId);
+        allow create, update: if isTenantStaff(shopId)
+          && hasNoSecretFields(request.resource.data)
+          && isValidIdempotencyKey(request.resource.data)
+          && request.resource.data.keys().size() <= 40;
+        allow delete: if isSignedIn() && hasTenantRole(shopId, ['Owner', 'Manager']);
+      }
+      match /stock_movements/{docId} {
+        allow read: if isTenantStaff(shopId);
+        allow create: if isSignedIn()
+          && hasTenantRole(shopId, ['Owner', 'Manager', 'Cashier', 'Storekeeper'])
+          && hasNoSecretFields(request.resource.data)
+          && request.resource.data.keys().size() <= 30;
+        // Immutable inventory movement trail
+        allow update, delete: if false;
+      }
+
+      // 10-12: Transactions, items & journal lines (hard deletes DENIED for ledger integrity)
+      match /transactions/{docId} {
+        allow read: if isTenantStaff(shopId);
+        allow create, update: if isTenantStaff(shopId)
+          && hasNoSecretFields(request.resource.data)
+          && isValidIdempotencyKey(request.resource.data)
+          && request.resource.data.keys().size() <= 75;
+        // Rolling 6-month one-way cloud retention prune restricted to Owner/Manager
+        allow delete: if isSignedIn() && hasTenantRole(shopId, ['Owner', 'Manager']);
+      }
+      match /transaction_items/{docId} {
+        allow read: if isTenantStaff(shopId);
+        allow create, update: if isSignedIn()
+          && hasTenantRole(shopId, ['Owner', 'Manager', 'Cashier'])
+          && hasNoSecretFields(request.resource.data)
+          && request.resource.data.keys().size() <= 40;
+        allow delete: if false;
+      }
+      match /journal_lines/{docId} {
+        allow read: if isTenantStaff(shopId);
+        allow create, update: if isSignedIn()
+          && hasTenantRole(shopId, ['Owner', 'Manager', 'Cashier'])
+          && hasNoSecretFields(request.resource.data)
+          && request.resource.data.keys().size() <= 30;
+        allow delete: if false;
+      }
+
+      // 13-15: Expenses, cash shifts & held orders
+      match /expenses/{docId} {
+        allow read: if isTenantStaff(shopId);
+        allow create, update: if isTenantStaff(shopId)
+          && hasNoSecretFields(request.resource.data)
+          && isValidIdempotencyKey(request.resource.data)
+          && request.resource.data.keys().size() <= 40;
+        allow delete: if isSignedIn() && hasTenantRole(shopId, ['Owner', 'Manager']);
+      }
+      match /cash_shifts/{docId} {
+        allow read: if isTenantStaff(shopId);
+        allow create, update: if isSignedIn()
+          && hasTenantRole(shopId, ['Owner', 'Manager', 'Cashier'])
+          && hasNoSecretFields(request.resource.data);
+        allow delete: if isSignedIn() && hasTenantRole(shopId, ['Owner']);
+      }
+      match /held_orders/{docId} {
+        allow read: if isTenantStaff(shopId);
+        allow create, update, delete: if isSignedIn()
+          && hasTenantRole(shopId, ['Owner', 'Manager', 'Cashier'])
+          && hasNoSecretFields(request.resource.data);
+      }
+
+      // 16-18: Immutable audit logs, shop settings & carryover checkpoints
+      match /audit_logs/{docId} {
+        allow read: if isSignedIn() && hasTenantRole(shopId, ['Owner', 'Manager']);
+        allow create: if isSignedIn()
+          && isTenantStaff(shopId)
+          && hasNoSecretFields(request.resource.data)
+          && request.resource.data.keys().size() <= 25;
+        // Append-only audit trail
+        allow update, delete: if false;
+      }
+      match /shop_settings/{docId} {
+        allow read: if isTenantStaff(shopId);
+        allow create, update: if isTenantStaff(shopId)
+          && hasNoSecretFields(request.resource.data)
+          && isValidIdempotencyKey(request.resource.data)
+          && request.resource.data.keys().size() <= 45;
+        allow delete: if false;
+      }
+      match /account_carryover_checkpoints/{accId} {
+        allow read: if isTenantStaff(shopId);
+        allow create, update: if isTenantStaff(shopId)
+          && hasNoSecretFields(request.resource.data)
+          && request.resource.data.keys().size() <= 30;
+        allow delete: if false;
+      }
+
+      // Cloud backup snapshots & append-only sync logs
+      match /snapshots/{snapId} {
+        allow read: if isTenantStaff(shopId);
+        allow create, update: if isTenantStaff(shopId)
+          && hasNoSecretFields(request.resource.data)
+          && request.resource.data.keys().size() <= 40;
+        allow delete: if isSignedIn() && hasTenantRole(shopId, ['Owner', 'Manager']);
+      }
+      match /sync_logs/{logId} {
+        allow read: if isTenantStaff(shopId);
+        allow create: if isSignedIn()
+          && isTenantStaff(shopId)
+          && hasNoSecretFields(request.resource.data)
+          && request.resource.data.keys().size() <= 30;
+        allow update, delete: if false;
+      }
+    }
+
+    // Default deny everything else
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

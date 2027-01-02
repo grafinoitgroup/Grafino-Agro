@@ -1,0 +1,102 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function shopMemberPath(shopId) {
+      return /databases/$(database)/documents/shops/$(shopId)/members/$(request.auth.uid);
+    }
+
+    function isShopMember(shopId) {
+      return isSignedIn() && exists(shopMemberPath(shopId));
+    }
+
+    function hasShopRole(shopId, allowedRoles) {
+      return isShopMember(shopId)
+        && get(shopMemberPath(shopId)).data.role in allowedRoles;
+    }
+
+    // Explicitly block any client-side reads/writes to developer secrets or AI API keys
+    match /{document=**}/secrets/{secretId} {
+      allow read, write: if false;
+    }
+    match /dev_secrets/{docId} {
+      allow read, write: if false;
+    }
+    match /ai_keys/{docId} {
+      allow read, write: if false;
+    }
+
+    match /shops/{shopId} {
+      allow read: if isShopMember(shopId);
+      // Only bootstrap shop doc if signed-in owner creates it without secret fields
+      allow create: if isSignedIn()
+        && request.resource.data.ownerUid == request.auth.uid
+        && !('geminiApiKey' in request.resource.data)
+        && !('developerSecret' in request.resource.data);
+      allow update: if hasShopRole(shopId, ['Owner', 'Manager'])
+        && !('geminiApiKey' in request.resource.data)
+        && !('developerSecret' in request.resource.data);
+      allow delete: if false;
+
+      // Membership records: owner manages team access; user can self-register as Owner only during shop bootstrap
+      match /members/{uid} {
+        allow read: if isShopMember(shopId) || (isSignedIn() && request.auth.uid == uid);
+        allow create: if (isSignedIn() && request.auth.uid == uid && getAfter(/databases/$(database)/documents/shops/$(shopId)).data.ownerUid == uid && request.resource.data.role == 'Owner')
+          || hasShopRole(shopId, ['Owner']);
+        allow update, delete: if hasShopRole(shopId, ['Owner']);
+      }
+
+      // Rolling 6-month transactions (cloud-only retention prune allowed for Owner/Manager)
+      match /transactions/{txId} {
+        allow read: if isShopMember(shopId);
+        allow create, update: if hasShopRole(shopId, ['Owner', 'Manager', 'Cashier'])
+          && request.resource.data.size() <= 60
+          && !('geminiApiKey' in request.resource.data)
+          && !('developerSecret' in request.resource.data);
+        allow delete: if hasShopRole(shopId, ['Owner', 'Manager']);
+      }
+
+      // Rolling 6-month expenses
+      match /expenses/{expId} {
+        allow read: if isShopMember(shopId);
+        allow create, update: if hasShopRole(shopId, ['Owner', 'Manager', 'Cashier'])
+          && request.resource.data.size() <= 30;
+        allow delete: if hasShopRole(shopId, ['Owner', 'Manager']);
+      }
+
+      // Compact account carryover checkpoints (keeps balances coherent after >6m cloud prune)
+      match /account_carryover_checkpoints/{accId} {
+        allow read: if isShopMember(shopId);
+        allow create, update: if hasShopRole(shopId, ['Owner', 'Manager'])
+          && request.resource.data.size() <= 30;
+        allow delete: if false;
+      }
+
+      // Master reference snapshots (accounts, products, stores, policies)
+      match /snapshots/{snapId} {
+        allow read: if isShopMember(shopId);
+        allow create, update: if hasShopRole(shopId, ['Owner', 'Manager'])
+          && request.resource.data.size() <= 40
+          && !('geminiApiKey' in request.resource.data)
+          && !('developerSecret' in request.resource.data);
+        allow delete: if hasShopRole(shopId, ['Owner', 'Manager']);
+      }
+
+      // Cloud-only prune & sync metadata logs
+      match /sync_logs/{logId} {
+        allow read: if isShopMember(shopId);
+        allow create: if hasShopRole(shopId, ['Owner', 'Manager', 'Cashier'])
+          && request.resource.data.size() <= 30;
+        allow update, delete: if false;
+      }
+    }
+
+    // Default deny everything else
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
