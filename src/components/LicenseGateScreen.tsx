@@ -166,6 +166,7 @@ export function LicenseGateScreen({
   const [feedbackDetail, setFeedbackDetail] = useState('');
   const [clearingCache, setClearingCache] = useState(false);
   const activatingRef = useRef(false);
+  const keyInputRef = useRef<HTMLInputElement | null>(null);
 
   const info = getLicenseBlockMessage(license);
   const isRemoteLock =
@@ -224,9 +225,36 @@ export function LicenseGateScreen({
     }
   }
 
+  function normalizeLicenseInput(rawValue: string): string {
+    return rawValue.trim().toUpperCase();
+  }
+
+  function clearStaleEmptyKeyFeedback() {
+    if (feedbackCode === 'EMPTY_KEY') {
+      setFeedback('');
+      setFeedbackCode('');
+      setFeedbackDetail('');
+    }
+  }
+
+  function handleNewKeyChange(rawValue: string) {
+    const normalized = normalizeLicenseInput(rawValue);
+    setNewKey(normalized);
+    setFeedback('');
+    setFeedbackCode('');
+    setFeedbackDetail('');
+  }
+
   async function runActivateKey() {
     if (activatingRef.current) return;
-    const trimmedKey = newKey.trim().toUpperCase();
+    const rawValue =
+      keyInputRef.current != null
+        ? keyInputRef.current.value
+        : newKey;
+    const trimmedKey = normalizeLicenseInput(rawValue);
+    if (trimmedKey !== newKey) {
+      setNewKey(trimmedKey);
+    }
     if (!trimmedKey) {
       setFeedbackCode('EMPTY_KEY');
       setFeedback('Enter a license key (e.g. AGRI-XXXX-XXXX) to activate.');
@@ -303,7 +331,7 @@ export function LicenseGateScreen({
   }
 
   return (
-    <div className="min-h-[100dvh] w-full overflow-y-auto flex items-center justify-center bg-slate-950 p-4 sm:p-6 safe-pt safe-pb">
+    <div className="min-h-[100dvh] w-full overflow-y-auto flex items-start sm:items-center justify-center bg-slate-950 px-4 sm:px-6 pt-[calc(max(env(safe-area-inset-top,0px),2rem)+0.75rem)] sm:pt-[calc(env(safe-area-inset-top,0px)+1.5rem)] pb-[calc(env(safe-area-inset-bottom,0px)+1rem)] sm:pb-[calc(env(safe-area-inset-bottom,0px)+1.5rem)]">
       <div className="relative z-10 w-full max-w-md bg-white rounded-xl border border-slate-200 shadow-2xl p-5 sm:p-6 text-center space-y-4 pointer-events-auto">
         <div className={`w-12 h-12 rounded-xl mx-auto flex items-center justify-center ${iconWrapClass}`}>
           {renderIcon()}
@@ -420,6 +448,7 @@ export function LicenseGateScreen({
               </div>
               <div className="flex flex-col sm:flex-row gap-2">
                 <input
+                  ref={keyInputRef}
                   type="text"
                   autoComplete="off"
                   autoCapitalize="characters"
@@ -427,11 +456,10 @@ export function LicenseGateScreen({
                   spellCheck={false}
                   enterKeyHint="go"
                   value={newKey}
-                  onChange={(e) => {
-                    setNewKey(e.target.value.toUpperCase());
-                    setFeedback('');
-                    setFeedbackCode('');
-                  }}
+                  onFocus={clearStaleEmptyKeyFeedback}
+                  onChange={(e) => handleNewKeyChange(e.target.value)}
+                  onInput={(e) => handleNewKeyChange(e.currentTarget.value)}
+                  onCompositionEnd={(e) => handleNewKeyChange(e.currentTarget.value)}
                   placeholder="AGRI-XXXX-XXXX"
                   className="flex-1 min-h-[44px] px-3 py-2 border border-slate-300 rounded-lg text-xs font-mono uppercase"
                 />

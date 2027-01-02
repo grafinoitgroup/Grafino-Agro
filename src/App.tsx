@@ -73,8 +73,15 @@ import {
 import { clearClientCacheAndReload, clearSyncQueue } from './lib/offlineDb.ts';
 import {
   buildClientRetentionBundleFromMirror,
+  mirrorLocalSnapshotToRealtime,
+  normalizeSyncedAccount,
+  normalizeSyncedBatch,
+  normalizeSyncedProduct,
+  normalizeSyncedTransaction,
+  readAllRealtimeCollections,
   saveLocalCloudSyncPrefs,
   startRealtimeClientSync,
+  type RealtimeCollectionName,
 } from './lib/realtimeSync.ts';
 import {
   bootstrapClientFirebaseFromSession,
@@ -127,6 +134,7 @@ export default function App() {
     hasValidActiveLicense(readLicenseSession())
   );
   const [showTerminalSetup, setShowTerminalSetup] = useState(false);
+  const [clientFirebaseReady, setClientFirebaseReady] = useState<boolean>(() => isClientFirebaseActive());
   const [updateStatus, setUpdateStatus] = useState<AppUpdateStatus | null>(null);
 
   // Navigation context
@@ -285,6 +293,17 @@ export default function App() {
     setCanSeePurchaseRates(data.canSeePurchaseRates);
     setFromCache(false);
 
+    const activeShopId = readLicenseSession()?.shopId?.trim();
+    if (activeShopId) {
+      void mirrorLocalSnapshotToRealtime(activeShopId, {
+        accounts: (data.accounts || []).map((a) => ({ id: a.id, data: a as unknown as Record<string, unknown> })),
+        products: (data.products || []).map((p) => ({ id: p.id, data: p as unknown as Record<string, unknown> })),
+        batches: (data.batches || []).map((b) => ({ id: b.id, data: b as unknown as Record<string, unknown> })),
+        transactions: (data.transactions || []).map((t) => ({ id: t.id, data: t as unknown as Record<string, unknown> })),
+        shop_settings: [{ id: 'primary', data: data.shop as unknown as Record<string, unknown> }],
+      });
+    }
+
     // Enforce route guard immediately if user lacks permission for active view
     setView((curr) => {
       if (curr === 'dashboard' && !(data.user.role === 'Owner' && data.user.perms.dashboard)) return 'pos';
@@ -393,12 +412,20 @@ export default function App() {
     };
 
     void bootstrapClientFirebaseFromSession().then((s) => {
-      if (active && s) {
-        setLicenseSession(s);
-        setTerminalVerified(hasValidActiveLicense(s));
+      if (active) {
+        if (s) {
+          setLicenseSession(s);
+          setTerminalVerified(hasValidActiveLicense(s));
+        }
+        setClientFirebaseReady(isClientFirebaseActive());
       }
       void runCheck(false);
     });
+
+    const onClientFirebaseReady = () => {
+      if (active) setClientFirebaseReady(isClientFirebaseActive());
+    };
+    window.addEventListener('grafino:client-firebase-ready', onClientFirebaseReady);
 
     const intervalId = window.setInterval(() => {
       void runCheck(true);
@@ -413,6 +440,7 @@ export default function App() {
       active = false;
       window.clearInterval(intervalId);
       window.removeEventListener('online', onOnlineVerify);
+      window.removeEventListener('grafino:client-firebase-ready', onClientFirebaseReady);
     };
   }, []);
 
@@ -575,17 +603,106 @@ export default function App() {
     });
   }, [aiDrawerOpen, drawerOpen, licenseModalOpen, pinModalOpen, superAdminOpen, supportGateOpen, user, view, waModal.open]);
 
+  // Non-destructive merge helper for realtime multi-device hydration (never deletes local rows)
+  const applyRealtimeRecords = useCallback(
+    (colName: RealtimeCollectionName, rawRecords: Array<Record<string, unknown>>) => {
+      if (rawRecords.length === 0) return;
+      const mergeById = <T extends { id: string }>(prev: T[], incoming: T[]): T[] => {
+        if (incoming.length === 0) return prev;
+        const map = new Map<string, T>();
+        for (const item of prev) map.set(item.id, item);
+        for (const item of incoming) {
+          const existing = map.get(item.id);
+          map.set(item.id, existing ? { ...existing, ...item } : item);
+        }
+        return Array.from(map.values());
+      };
+
+      if (colName === 'products') {
+        const normalized = rawRecords
+          .map(normalizeSyncedProduct)
+          .filter((x): x is Product => Boolean(x));
+        if (normalized.length > 0) setProducts((prev) => mergeById(prev, normalized));
+      } else if (colName === 'batches') {
+        const normalized = rawRecords
+          .map(normalizeSyncedBatch)
+          .filter((x): x is Batch => Boolean(x));
+        if (normalized.length > 0) setBatches((prev) => mergeById(prev, normalized));
+      } else if (colName === 'accounts') {
+        const normalized = rawRecords
+          .map(normalizeSyncedAccount)
+          .filter((x): x is Account => Boolean(x));
+        if (normalized.length > 0) setAccounts((prev) => mergeById(prev, normalized));
+      } else if (colName === 'transactions') {
+        const normalized = rawRecords
+          .map(normalizeSyncedTransaction)
+          .filter((x): x is Transaction => Boolean(x));
+        if (normalized.length > 0) setTransactions((prev) => mergeById(prev, normalized));
+      } else if (colName === 'shop_settings') {
+        const latest = rawRecords[rawRecords.length - 1];
+        if (latest && typeof latest === 'object') {
+          setShop((prev) => ({
+            ...prev,
+            ...(typeof latest.name === 'string' && latest.name.trim() ? { name: latest.name.trim() } : {}),
+            ...(typeof latest.company === 'string' && latest.company.trim() ? { company: latest.company.trim() } : {}),
+            ...(typeof latest.tagline === 'string' ? { tagline: latest.tagline } : {}),
+            ...(typeof latest.address === 'string' ? { address: latest.address } : {}),
+            ...(typeof latest.city === 'string' && latest.city.trim() ? { city: latest.city.trim() } : {}),
+            ...(typeof latest.phone === 'string' ? { phone: latest.phone } : {}),
+            ...(typeof latest.ntn === 'string' ? { ntn: latest.ntn } : {}),
+            ...(typeof latest.receiptFooter === 'string' ? { receiptFooter: latest.receiptFooter } : {}),
+            ...(typeof latest.logoDataUrl === 'string' ? { logoDataUrl: latest.logoDataUrl } : {}),
+            ...(typeof latest.workingDate === 'string' && latest.workingDate.trim()
+              ? { workingDate: latest.workingDate.trim() }
+              : {}),
+            ...(latest.receipt && typeof latest.receipt === 'object'
+              ? { receipt: latest.receipt as ShopSettings['receipt'] }
+              : {}),
+          }));
+        }
+      }
+    },
+    []
+  );
+
+  // Hydrate cached realtime mirror immediately on connect/reload (works offline & in Capacitor APK)
+  useEffect(() => {
+    if (!hasValidActiveLicense(licenseSession) || !licenseSession?.shopId) return;
+    let active = true;
+    void readAllRealtimeCollections(licenseSession.shopId).then((mirror) => {
+      if (!active) return;
+      applyRealtimeRecords('accounts', mirror.accounts);
+      applyRealtimeRecords('products', mirror.products);
+      applyRealtimeRecords('batches', mirror.batches);
+      applyRealtimeRecords('transactions', mirror.transactions);
+      applyRealtimeRecords('shop_settings', mirror.shop_settings);
+    });
+    return () => {
+      active = false;
+    };
+  }, [applyRealtimeRecords, licenseSession]);
+
   // Realtime 2-device sync across shared Client BYOF Firebase (non-destructive; ignores cloud prunes)
   useEffect(() => {
-    if (!hasValidActiveLicense(licenseSession) || !licenseSession?.cloudSyncEnabled || !isClientFirebaseActive()) {
+    if (
+      !hasValidActiveLicense(licenseSession) ||
+      !licenseSession?.cloudSyncEnabled ||
+      (!clientFirebaseReady && !isClientFirebaseActive())
+    ) {
       return;
     }
     return startRealtimeClientSync(licenseSession, (evt) => {
+      if (evt.records && evt.records.length > 0) {
+        applyRealtimeRecords(
+          evt.collection,
+          evt.records.map((r) => ({ ...r.data, id: r.data.id || r.id }))
+        );
+      }
       if (user && evt.mergedCount > 0 && !isStaticNoApiHost()) {
         void refreshAuthenticated().catch(() => {});
       }
     });
-  }, [licenseSession, refreshAuthenticated, user]);
+  }, [applyRealtimeRecords, clientFirebaseReady, licenseSession, refreshAuthenticated, user]);
 
   // Electron packaged auto-updater status subscription (non-blocking)
   useEffect(() => {
@@ -1209,6 +1326,9 @@ export default function App() {
           <SettingsView
             user={user}
             workingDate={shop.workingDate}
+            products={products}
+            batches={batches}
+            accounts={accounts}
             onOpenMenu={() => setDrawerOpen(true)}
             onBackPos={() => setView('pos')}
             onOpenSupport={() => setSupportGateOpen(true)}

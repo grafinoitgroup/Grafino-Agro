@@ -92,6 +92,7 @@ export function TerminalSetupScreen({
   const [notice, setNotice] = useState('');
   const deviceId = getOrCreateDeviceId();
   const activatingRef = useRef(false);
+  const licenseInputRef = useRef<HTMLInputElement | null>(null);
 
   // Super Admin Email + Password login state (Master Firebase Auth)
   const [adminEmail, setAdminEmail] = useState('');
@@ -101,9 +102,38 @@ export function TerminalSetupScreen({
   const [adminError, setAdminError] = useState('');
   const [adminErrorDetail, setAdminErrorDetail] = useState('');
 
+  function normalizeLicenseInput(rawValue: string): string {
+    return rawValue.trim().toUpperCase();
+  }
+
+  function clearStaleEmptyKeyError() {
+    if (errorCode === 'EMPTY_KEY') {
+      setError('');
+      setErrorCode('');
+      setErrorDetail('');
+      setLockReason(undefined);
+    }
+  }
+
+  function handleLicenseKeyChange(rawValue: string) {
+    const normalized = normalizeLicenseInput(rawValue);
+    setLicenseKey(normalized);
+    setError('');
+    setErrorCode('');
+    setErrorDetail('');
+    setLockReason(undefined);
+  }
+
   async function runActivate() {
     if (activatingRef.current) return;
-    const trimmedKey = licenseKey.trim().toUpperCase();
+    const rawValue =
+      licenseInputRef.current != null
+        ? licenseInputRef.current.value
+        : licenseKey;
+    const trimmedKey = normalizeLicenseInput(rawValue);
+    if (trimmedKey !== licenseKey) {
+      setLicenseKey(trimmedKey);
+    }
     if (!trimmedKey) {
       setErrorCode('EMPTY_KEY');
       setError('Enter your license key (e.g. AGRI-XXXX-XXXX) to activate this terminal.');
@@ -337,6 +367,7 @@ export function TerminalSetupScreen({
           <div className="relative">
             <KeyRound className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
+              ref={licenseInputRef}
               id="terminal-license-key"
               type="text"
               autoComplete="off"
@@ -345,12 +376,10 @@ export function TerminalSetupScreen({
               spellCheck={false}
               enterKeyHint="go"
               value={licenseKey}
-              onChange={(e) => {
-                setLicenseKey(e.target.value.toUpperCase());
-                setError('');
-                setErrorCode('');
-                setLockReason(undefined);
-              }}
+              onFocus={clearStaleEmptyKeyError}
+              onChange={(e) => handleLicenseKeyChange(e.target.value)}
+              onInput={(e) => handleLicenseKeyChange(e.currentTarget.value)}
+              onCompositionEnd={(e) => handleLicenseKeyChange(e.currentTarget.value)}
               placeholder="AGRI-XXXX-XXXX"
               className="w-full pl-9 pr-3 py-2.5 min-h-[44px] rounded-lg border border-slate-300 text-sm font-mono uppercase tracking-wider focus:outline-none focus:border-emerald-700 focus:ring-1 focus:ring-emerald-700"
             />
@@ -518,15 +547,15 @@ export function TerminalSetupScreen({
   // Modal variant (opened from SettingsView)
   if (variant === 'modal') {
     return (
-      <div className="no-print fixed inset-0 z-[110] bg-slate-900/60 flex items-center justify-center p-2.5 sm:p-4 safe-pt safe-pb overflow-y-auto">
-        <div className="w-full max-w-lg max-h-[90dvh] bg-white border border-slate-200 rounded-xl overflow-y-auto shadow-2xl">
+      <div className="no-print fixed inset-0 z-[110] bg-slate-900/60 flex items-start sm:items-center justify-center px-2.5 sm:px-4 pt-[calc(max(env(safe-area-inset-top,0px),2rem)+0.75rem)] sm:pt-[calc(env(safe-area-inset-top,0px)+1rem)] pb-[calc(env(safe-area-inset-bottom,0px)+0.75rem)] sm:pb-[calc(env(safe-area-inset-bottom,0px)+1rem)] overflow-y-auto">
+        <div className="w-full max-w-lg max-h-full sm:max-h-[90dvh] bg-white border border-slate-200 rounded-xl overflow-y-auto shadow-2xl">
           <div className="sticky top-0 z-10 px-4 sm:px-5 py-3.5 bg-slate-900 text-white flex items-center justify-between gap-3">
             <div className="flex items-center gap-2.5 min-w-0">
               <div className="w-8 h-8 rounded-lg bg-emerald-700 flex items-center justify-center shrink-0">
                 <Sprout className="w-4 h-4 text-white" />
               </div>
               <div className="min-w-0">
-                <h1 className="text-sm font-bold truncate">Verify Terminal &amp; License</h1>
+                <h1 className="text-sm font-bold leading-snug break-words">Verify Terminal &amp; License</h1>
                 <p className="text-[11px] text-slate-300 truncate">{shopName || 'Grafino Agro'}</p>
               </div>
             </div>
@@ -561,7 +590,7 @@ export function TerminalSetupScreen({
 
   // Full-screen Gate 1 matching LoginScreen.tsx emerald split layout
   return (
-    <div className="min-h-[100dvh] w-full overflow-y-auto bg-slate-900 flex flex-col items-center justify-center p-3 sm:p-4 safe-pt safe-pb gap-4">
+    <div className="min-h-[100dvh] w-full overflow-y-auto bg-slate-900 flex flex-col items-center justify-start md:justify-center px-3 sm:px-4 pt-[calc(max(env(safe-area-inset-top,0px),2rem)+0.75rem)] md:pt-[calc(env(safe-area-inset-top,0px)+1rem)] pb-[calc(env(safe-area-inset-bottom,0px)+0.75rem)] sm:pb-[calc(env(safe-area-inset-bottom,0px)+1rem)] gap-4">
       <div className="relative z-10 w-full max-w-4xl flex flex-col md:flex-row rounded-2xl overflow-hidden border border-slate-700 bg-white shadow-2xl pointer-events-auto">
         {/* Left Identity Panel */}
         <div className="md:w-5/12 bg-emerald-900 text-white p-5 sm:p-8 flex flex-col justify-between">
@@ -615,9 +644,9 @@ export function TerminalSetupScreen({
 
         {/* Right Panel: Terminal Verification + Super Admin Email/Password Login */}
         <div className="relative z-10 md:w-7/12 p-5 sm:p-8 flex flex-col justify-center min-w-0 pointer-events-auto">
-          <div className="flex flex-wrap items-center justify-between gap-3 mb-5">
-            <div>
-              <h2 className="text-lg font-bold text-slate-900">
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 sm:gap-3 mb-5">
+            <div className="min-w-0">
+              <h2 className="text-lg font-bold text-slate-900 leading-snug">
                 {activeTab === 'terminal' ? 'Terminal Activation' : 'Admin Sign In'}
               </h2>
               <p className="text-xs text-slate-500 mt-0.5">

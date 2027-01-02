@@ -62,6 +62,7 @@ import {
   buildClientRetentionBundleFromMirror,
   computeRollingCutoffDate,
   getRealtimeSyncStatus,
+  mirrorLocalSnapshotToRealtime,
   pushRealtimeDoc,
   readLocalCloudSyncPrefs,
   readLocalShopProfile,
@@ -77,10 +78,13 @@ import {
   resolveReceiptSettings,
 } from '../lib/receiptPrint.ts';
 import type {
+  Account,
   BackupValidationPreview,
+  Batch,
   DesktopPrinter,
   LicenseSession,
   PaperSizeOption,
+  Product,
   ReceiptPartnerLogo,
   SafeUser,
   ShopSettings,
@@ -90,6 +94,9 @@ import type {
 interface SettingsViewProps {
   user: SafeUser;
   workingDate: string;
+  products?: Product[];
+  batches?: Batch[];
+  accounts?: Account[];
   onOpenMenu: () => void;
   onBackPos: () => void;
   onOpenSupport?: () => void;
@@ -101,6 +108,9 @@ interface SettingsViewProps {
 export function SettingsView({
   user,
   workingDate,
+  products: liveProducts = [],
+  batches: liveBatches = [],
+  accounts: liveAccounts = [],
   onOpenMenu,
   onBackPos,
   onOpenSupport,
@@ -766,9 +776,6 @@ export function SettingsView({
         bundle = await buildClientRetentionBundleFromMirror(licenseSession, cutoff);
       }
 
-      const result = await syncAndPruneFirebaseRetention(true, bundle);
-
-      // Keep shop_settings synced on Client Firebase during manual Sync & Prune
       const currentProfile = readLocalShopProfile() || {
         name: name.trim(),
         company: company.trim(),
@@ -781,6 +788,45 @@ export function SettingsView({
         logoDataUrl,
         workingDate,
       };
+
+      // Ensure live products, batches, accounts, and shop_settings are pushed so
+      // other devices (mobile APK / web) hydrate operational data immediately.
+      const normalizedBundle = {
+        ...bundle,
+        masterSnapshot: {
+          ...bundle.masterSnapshot,
+          accounts:
+            bundle.masterSnapshot?.accounts?.length
+              ? bundle.masterSnapshot.accounts
+              : (liveAccounts as unknown as Array<Record<string, unknown>>),
+          products:
+            bundle.masterSnapshot?.products?.length
+              ? bundle.masterSnapshot.products
+              : (liveProducts as unknown as Array<Record<string, unknown>>),
+        },
+        batches:
+          liveBatches.length > 0
+            ? (liveBatches as unknown as Array<Record<string, unknown>>)
+            : bundle.batches || [],
+        shopSettings: { ...currentProfile },
+      };
+
+      await mirrorLocalSnapshotToRealtime(targetShopId, {
+        accounts: (normalizedBundle.masterSnapshot.accounts || [])
+          .map((a) => ({ id: String(a.id || ''), data: a }))
+          .filter((x) => x.id.length > 0),
+        products: (normalizedBundle.masterSnapshot.products || [])
+          .map((p) => ({ id: String(p.id || ''), data: p }))
+          .filter((x) => x.id.length > 0),
+        batches: (normalizedBundle.batches || [])
+          .map((b) => ({ id: String(b.id || ''), data: b }))
+          .filter((x) => x.id.length > 0),
+        shop_settings: [{ id: 'primary', data: { ...currentProfile, id: 'primary' } }],
+      });
+
+      const result = await syncAndPruneFirebaseRetention(true, normalizedBundle);
+
+      // Keep shop_settings synced on Client Firebase during manual Sync & Prune
       if (getRealtimeSyncStatus(licenseSession).live && licenseSession?.shopId) {
         await pushRealtimeDoc(
           licenseSession,

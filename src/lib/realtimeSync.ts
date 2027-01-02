@@ -1,6 +1,7 @@
 import {
   collection,
   doc,
+  getDoc,
   onSnapshot,
   setDoc,
   type Unsubscribe,
@@ -14,7 +15,7 @@ import {
   type CarryoverCheckpoint,
   type CloudRetentionBundle,
 } from './firebase.ts';
-import type { LicenseSession, ShopSettings } from '../types/domain.ts';
+import type { Account, Batch, LicenseSession, Product, ShopSettings, Transaction } from '../types/domain.ts';
 
 export const REALTIME_COLLECTIONS = [
   'accounts',
@@ -31,6 +32,8 @@ export interface RealtimeMergedEvent {
   collection: RealtimeCollectionName;
   mergedCount: number;
   updatedAt: string;
+  shopId?: string;
+  records?: Array<{ id: string; data: Record<string, unknown> }>;
 }
 
 export interface RealtimeSyncStatus {
@@ -108,9 +111,11 @@ function getRecordStamp(data: Record<string, unknown>): number {
  */
 async function mergeDocsLocally(
   storeName: RealtimeCollectionName,
-  incoming: Array<{ id: string; data: Record<string, unknown> }>
+  incoming: Array<{ id: string; data: Record<string, unknown> }>,
+  shopId?: string
 ): Promise<number> {
   if (incoming.length === 0) return 0;
+  const cleanShopId = shopId?.trim() || undefined;
   try {
     const db = await openMirrorDb();
     let merged = 0;
@@ -120,14 +125,16 @@ async function mergeDocsLocally(
 
       for (const item of incoming) {
         const mergeKey = resolveMergeKey(item.id, item.data);
-        const getReq = store.get(mergeKey);
+        const scopedKey = cleanShopId ? `${cleanShopId}::${mergeKey}` : mergeKey;
+        const getReq = store.get(scopedKey);
         getReq.onsuccess = () => {
           const existing = getReq.result as (Record<string, unknown> & { _mergeKey: string }) | undefined;
           if (!existing) {
             store.put({
               ...item.data,
               id: item.data.id || item.id,
-              _mergeKey: mergeKey,
+              _mergeKey: scopedKey,
+              ...(cleanShopId ? { _shopId: cleanShopId } : {}),
             });
             merged++;
           } else {
@@ -138,7 +145,8 @@ async function mergeDocsLocally(
                 ...existing,
                 ...item.data,
                 id: item.data.id || existing.id || item.id,
-                _mergeKey: mergeKey,
+                _mergeKey: scopedKey,
+                ...(cleanShopId ? { _shopId: cleanShopId } : {}),
               });
               merged++;
             }
@@ -157,21 +165,151 @@ async function mergeDocsLocally(
 }
 
 export async function readRealtimeCollection<T = Record<string, unknown>>(
-  storeName: RealtimeCollectionName
+  storeName: RealtimeCollectionName,
+  shopId?: string
 ): Promise<T[]> {
+  const cleanShopId = shopId?.trim() || undefined;
   try {
     const db = await openMirrorDb();
-    const rows = await new Promise<T[]>((resolve, reject) => {
+    const rows = await new Promise<Array<Record<string, unknown>>>((resolve, reject) => {
       const tx = db.transaction(storeName, 'readonly');
       const req = tx.objectStore(storeName).getAll();
-      req.onsuccess = () => resolve((req.result as T[]) || []);
+      req.onsuccess = () => resolve((req.result as Array<Record<string, unknown>>) || []);
       req.onerror = () => reject(req.error);
     });
     db.close();
-    return rows;
+    const filtered = cleanShopId
+      ? rows.filter((r) => !r._shopId || r._shopId === cleanShopId)
+      : rows;
+    return filtered as T[];
   } catch {
     return [];
   }
+}
+
+export async function readAllRealtimeCollections(shopId?: string): Promise<
+  Record<RealtimeCollectionName, Array<Record<string, unknown>>>
+> {
+  const [accounts, products, batches, transactions, expenses, shop_settings] = await Promise.all([
+    readRealtimeCollection<Record<string, unknown>>('accounts', shopId),
+    readRealtimeCollection<Record<string, unknown>>('products', shopId),
+    readRealtimeCollection<Record<string, unknown>>('batches', shopId),
+    readRealtimeCollection<Record<string, unknown>>('transactions', shopId),
+    readRealtimeCollection<Record<string, unknown>>('expenses', shopId),
+    readRealtimeCollection<Record<string, unknown>>('shop_settings', shopId),
+  ]);
+  return { accounts, products, batches, transactions, expenses, shop_settings };
+}
+
+export async function mirrorLocalSnapshotToRealtime(
+  shopId: string,
+  payload: Partial<Record<RealtimeCollectionName, Array<{ id: string; data: Record<string, unknown> }>>>
+): Promise<void> {
+  const jobs: Array<Promise<number>> = [];
+  for (const colName of REALTIME_COLLECTIONS) {
+    const rows = payload[colName];
+    if (rows && rows.length > 0) {
+      jobs.push(mergeDocsLocally(colName, rows, shopId));
+    }
+  }
+  await Promise.all(jobs);
+}
+
+export function normalizeSyncedProduct(raw: Record<string, unknown>): Product | null {
+  const id = String(raw.id || raw._mergeKey || '').trim();
+  const name = String(raw.name || '').trim();
+  if (!id || !name) return null;
+  const unitsPerCarton = Number(raw.unitsPerCarton ?? raw.units_per_carton ?? 1) || 1;
+  const salePrice = Number(raw.salePrice ?? raw.sale_price ?? 0) || 0;
+  const minStock = Number(raw.minStock ?? raw.min_stock ?? 0) || 0;
+  const purchaseRaw = raw.purchasePrice ?? raw.purchase_price;
+  return {
+    id,
+    name,
+    groupName: String(raw.groupName ?? raw.group_name ?? ''),
+    category: String(raw.category || 'General'),
+    company: String(raw.company || ''),
+    pack: String(raw.pack || ''),
+    unitsPerCarton,
+    salePrice,
+    ...(purchaseRaw !== undefined && purchaseRaw !== null ? { purchasePrice: Number(purchaseRaw) || 0 } : {}),
+    minStock,
+    ...(raw.supplierReturnEnabled !== undefined ? { supplierReturnEnabled: Boolean(raw.supplierReturnEnabled) } : {}),
+    ...(raw.storeQtys && typeof raw.storeQtys === 'object' ? { storeQtys: raw.storeQtys as Record<string, number> } : {}),
+    ...(raw.shopQty !== undefined ? { shopQty: Number(raw.shopQty) || 0 } : {}),
+    ...(raw.godownQty !== undefined ? { godownQty: Number(raw.godownQty) || 0 } : {}),
+    ...(raw.totalQty !== undefined ? { totalQty: Number(raw.totalQty) || 0 } : {}),
+  };
+}
+
+export function normalizeSyncedBatch(raw: Record<string, unknown>): Batch | null {
+  const id = String(raw.id || raw._mergeKey || '').trim();
+  const productId = String(raw.productId ?? raw.product_id ?? '').trim();
+  if (!id || !productId) return null;
+  return {
+    id,
+    productId,
+    batchNo: String(raw.batchNo ?? raw.batch_no ?? id),
+    store: (String(raw.store || 'Shop') as Batch['store']),
+    expiry: String(raw.expiry || ''),
+    qty: Number(raw.qty ?? 0) || 0,
+    packType: (raw.packType ?? raw.pack_type ?? 'Loose') === 'Carton' ? 'Carton' : 'Loose',
+    parentBatchId: (raw.parentBatchId ?? raw.parent_batch_id ?? null) as string | null,
+  };
+}
+
+export function normalizeSyncedAccount(raw: Record<string, unknown>): Account | null {
+  const id = String(raw.id || raw._mergeKey || '').trim();
+  const name = String(raw.name || '').trim();
+  if (!id || !name) return null;
+  let roles: Account['roles'] | undefined;
+  if (Array.isArray(raw.roles)) {
+    roles = raw.roles as Account['roles'];
+  } else if (typeof raw.roles_json === 'string' && raw.roles_json.trim()) {
+    try {
+      const parsed = JSON.parse(raw.roles_json);
+      if (Array.isArray(parsed)) roles = parsed as Account['roles'];
+    } catch {
+      // ignore malformed roles_json
+    }
+  }
+  return {
+    id,
+    code: String(raw.code || ''),
+    name,
+    category: (String(raw.category || 'Customer') as Account['category']),
+    ...(roles ? { roles } : {}),
+    area: String(raw.area || ''),
+    phone: String(raw.phone || ''),
+    guarantor: String(raw.guarantor || ''),
+    limitAmount: Number(raw.limitAmount ?? raw.limit_amount ?? 0) || 0,
+    openDr: Number(raw.openDr ?? raw.open_dr ?? 0) || 0,
+    openCr: Number(raw.openCr ?? raw.open_cr ?? 0) || 0,
+    lastTally: String(raw.lastTally ?? raw.last_tally ?? ''),
+    isSystem: Boolean(raw.isSystem ?? raw.is_system ?? false),
+    ...(raw.balance !== undefined ? { balance: Number(raw.balance) || 0 } : {}),
+  };
+}
+
+export function normalizeSyncedTransaction(raw: Record<string, unknown>): Transaction | null {
+  const id = String(raw.id || raw._mergeKey || '').trim();
+  if (!id) return null;
+  return {
+    ...(raw as unknown as Transaction),
+    id,
+    voucherNo: String(raw.voucherNo ?? raw.voucher_no ?? id),
+    date: String(raw.date || ''),
+    accountId: String(raw.accountId ?? raw.account_id ?? ''),
+    counterId: (raw.counterId ?? raw.counter_id ?? null) as string | null,
+    cashReceived: Number(raw.cashReceived ?? raw.cash_received ?? 0) || 0,
+    debit: Number(raw.debit ?? 0) || 0,
+    credit: Number(raw.credit ?? 0) || 0,
+    laborCost: Number(raw.laborCost ?? raw.labor_cost ?? 0) || 0,
+    freightCost: Number(raw.freightCost ?? raw.freight_cost ?? 0) || 0,
+    refVoucherNo: String(raw.refVoucherNo ?? raw.ref_voucher_no ?? ''),
+    remarks: String(raw.remarks || ''),
+    policy: String(raw.policy || ''),
+  };
 }
 
 /**
@@ -204,8 +342,59 @@ export function startRealtimeClientSync(
   const unsubs: Unsubscribe[] = [];
   let cancelled = false;
 
+  const emitMerged = (
+    colName: RealtimeCollectionName,
+    records: Array<{ id: string; data: Record<string, unknown> }>,
+    mergedCount: number
+  ) => {
+    const evt: RealtimeMergedEvent = {
+      collection: colName,
+      mergedCount,
+      updatedAt: new Date().toISOString(),
+      shopId: session.shopId,
+      records,
+    };
+    onMerged?.(evt);
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('grafino:realtime-sync', { detail: evt }));
+    }
+  };
+
   void ensureClientAuthSignedIn({ shopId: session.shopId }).then((authCheck) => {
     if (cancelled || !authCheck.ok) return;
+
+    // Fallback hydration from snapshots/master so older backups written before
+    // direct operational collection upserts still hydrate accounts & products.
+    void getDoc(doc(db, shopPath, 'snapshots', 'master'))
+      .then((snap) => {
+        if (cancelled || !snap.exists()) return;
+        const data = snap.data() as Record<string, unknown>;
+        const snapAccounts = Array.isArray(data.accounts) ? (data.accounts as Array<Record<string, unknown>>) : [];
+        const snapProducts = Array.isArray(data.products) ? (data.products as Array<Record<string, unknown>>) : [];
+        if (snapAccounts.length > 0) {
+          const items = snapAccounts
+            .map((a) => ({ id: String(a.id || ''), data: a }))
+            .filter((x) => x.id.length > 0);
+          if (items.length > 0) {
+            void mergeDocsLocally('accounts', items, session.shopId).then((m) => {
+              if (!cancelled) emitMerged('accounts', items, m);
+            });
+          }
+        }
+        if (snapProducts.length > 0) {
+          const items = snapProducts
+            .map((p) => ({ id: String(p.id || ''), data: p }))
+            .filter((x) => x.id.length > 0);
+          if (items.length > 0) {
+            void mergeDocsLocally('products', items, session.shopId).then((m) => {
+              if (!cancelled) emitMerged('products', items, m);
+            });
+          }
+        }
+      })
+      .catch((err) => {
+        reportClientPermissionError(err, session.shopId);
+      });
 
     for (const colName of REALTIME_COLLECTIONS) {
       try {
@@ -214,6 +403,7 @@ export function startRealtimeClientSync(
           colRef,
           { includeMetadataChanges: false },
           (snapshot) => {
+            if (cancelled) return;
             const addedOrModified: Array<{ id: string; data: Record<string, unknown> }> = [];
             for (const change of snapshot.docChanges()) {
               // NEVER propagate cloud deletions/prunes locally
@@ -226,17 +416,9 @@ export function startRealtimeClientSync(
             }
             if (addedOrModified.length === 0) return;
 
-            void mergeDocsLocally(colName, addedOrModified).then((mergedCount) => {
-              if (mergedCount > 0) {
-                const evt: RealtimeMergedEvent = {
-                  collection: colName,
-                  mergedCount,
-                  updatedAt: new Date().toISOString(),
-                };
-                onMerged?.(evt);
-                if (typeof window !== 'undefined') {
-                  window.dispatchEvent(new CustomEvent('grafino:realtime-sync', { detail: evt }));
-                }
+            void mergeDocsLocally(colName, addedOrModified, session.shopId).then((mergedCount) => {
+              if (!cancelled) {
+                emitMerged(colName, addedOrModified, mergedCount);
               }
             });
           },
@@ -411,11 +593,13 @@ export async function buildClientRetentionBundleFromMirror(
       ? cutoffDateOverride.trim()
       : computeRollingCutoffDate(6);
 
-  const [accounts, products, transactions, expenses] = await Promise.all([
-    readRealtimeCollection<Record<string, unknown>>('accounts'),
-    readRealtimeCollection<Record<string, unknown>>('products'),
-    readRealtimeCollection<Record<string, unknown>>('transactions'),
-    readRealtimeCollection<Record<string, unknown>>('expenses'),
+  const [accounts, products, batches, transactions, expenses, shopSettingsRows] = await Promise.all([
+    readRealtimeCollection<Record<string, unknown>>('accounts', shopId),
+    readRealtimeCollection<Record<string, unknown>>('products', shopId),
+    readRealtimeCollection<Record<string, unknown>>('batches', shopId),
+    readRealtimeCollection<Record<string, unknown>>('transactions', shopId),
+    readRealtimeCollection<Record<string, unknown>>('expenses', shopId),
+    readRealtimeCollection<Record<string, unknown>>('shop_settings', shopId),
   ]);
 
   const recentTransactions: CloudRetentionBundle['recentTransactions'] = [];
@@ -493,6 +677,11 @@ export async function buildClientRetentionBundleFromMirror(
     estimatedBytes = 0;
   }
 
+  const shopSettings =
+    (shopSettingsRows.length > 0 ? shopSettingsRows[0] : null) ||
+    (readLocalShopProfile() as Record<string, unknown> | null) ||
+    undefined;
+
   return {
     shopId,
     generatedAt: nowIso,
@@ -509,6 +698,8 @@ export async function buildClientRetentionBundleFromMirror(
       policies: [],
       updatedAt: nowIso,
     },
+    batches,
+    shopSettings,
     localStats: {
       totalLocalTransactions: transactions.length,
       olderThanCutoffLocalTransactions: olderTxCount,

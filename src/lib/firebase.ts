@@ -94,6 +94,8 @@ export interface CloudRetentionBundle {
     policies: Array<Record<string, unknown>>;
     updatedAt: string;
   };
+  batches?: Array<Record<string, unknown>>;
+  shopSettings?: Record<string, unknown>;
   localStats: {
     totalLocalTransactions: number;
     olderThanCutoffLocalTransactions: number;
@@ -402,6 +404,9 @@ export async function resetClientFirebase(): Promise<void> {
       // Ignore teardown races when switching licenses
     }
   }
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('grafino:client-firebase-ready', { detail: { projectId: null } }));
+  }
 }
 
 /**
@@ -429,6 +434,12 @@ export async function initClientFirebase(config: ClientFirebaseConfig): Promise<
   clientAuth = getAuth(clientApp);
   clientDb = getFirestore(clientApp);
   activeClientConfigKey = nextKey;
+
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(
+      new CustomEvent('grafino:client-firebase-ready', { detail: { projectId: config.projectId } })
+    );
+  }
 
   return {
     app: clientApp,
@@ -801,6 +812,63 @@ export async function syncAndPruneFirebaseRetention(
       },
       { merge: true }
     );
+
+    // 4b. Non-destructively upsert operational collections so realtime onSnapshot clients
+    //     (mobile APK / web) hydrate accounts, products, batches, and shop_settings directly.
+    const upsertOperationalCollection = async (
+      colName: 'accounts' | 'products' | 'batches',
+      rows: Array<Record<string, unknown>>
+    ) => {
+      for (let i = 0; i < rows.length; i += MAX_BATCH) {
+        const batch = writeBatch(db);
+        const slice = rows.slice(i, i + MAX_BATCH);
+        let ops = 0;
+        for (const row of slice) {
+          const rawId = typeof row.id === 'string' && row.id.trim() ? row.id.trim() : '';
+          const docKey =
+            (typeof row.idempotency_key === 'string' && row.idempotency_key.trim()) ||
+            (typeof row.idempotencyKey === 'string' && row.idempotencyKey.trim()) ||
+            rawId;
+          if (!docKey) continue;
+          batch.set(
+            doc(db, shopPath, colName, docKey),
+            {
+              ...row,
+              id: rawId || docKey,
+              idempotency_key: docKey,
+              updatedAt: nowIso,
+              syncedAt: nowIso,
+            },
+            { merge: true }
+          );
+          ops++;
+        }
+        if (ops > 0) await batch.commit();
+      }
+    };
+
+    if (Array.isArray(bundle.masterSnapshot?.accounts) && bundle.masterSnapshot.accounts.length > 0) {
+      await upsertOperationalCollection('accounts', bundle.masterSnapshot.accounts);
+    }
+    if (Array.isArray(bundle.masterSnapshot?.products) && bundle.masterSnapshot.products.length > 0) {
+      await upsertOperationalCollection('products', bundle.masterSnapshot.products);
+    }
+    if (Array.isArray(bundle.batches) && bundle.batches.length > 0) {
+      await upsertOperationalCollection('batches', bundle.batches);
+    }
+    if (bundle.shopSettings && typeof bundle.shopSettings === 'object') {
+      await setDoc(
+        doc(db, shopPath, 'shop_settings', 'primary'),
+        {
+          ...bundle.shopSettings,
+          id: 'primary',
+          idempotency_key: 'primary',
+          updatedAt: nowIso,
+          syncedAt: nowIso,
+        },
+        { merge: true }
+      );
+    }
 
     // 5. One-way cloud prune: delete cloud docs strictly older than a valid past cutoffDate.
     //    Local SQLite / IndexedDB history is NEVER touched or deleted.
