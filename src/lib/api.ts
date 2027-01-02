@@ -26,11 +26,13 @@ import type {
   UserRole,
 } from '../types/domain.ts';
 import { isNativePlatform } from './capacitor.ts';
+import { LocalRouterError, routeLocalApiRequest } from './dataRouter.ts';
 import { readCachedStaffCredentials, readOfflineAuthSession, verifyPinAgainstHash } from './offlineAuth.ts';
 import {
   cachePublicCatalog,
   readCachedPublicCatalog,
 } from './offlineDb.ts';
+import { flushSyncOutbox } from './realtimeSync.ts';
 
 // Session token lives strictly in JS memory (never persisted to localStorage / sessionStorage)
 let authToken: string | null = null;
@@ -45,6 +47,44 @@ function isElectronBackend(): boolean {
 
 export function isStaticNoApiHost(): boolean {
   return isNativePlatform() || (!isElectronBackend() && Date.now() < staticHostNoApiUntil);
+}
+
+/** True when operating in Option 2 Serverless Local+Cloud Mode (IndexedDB + Client Firebase). */
+export function isServerlessLocalMode(): boolean {
+  return isStaticNoApiHost();
+}
+
+function canUseLocalRouter(url: string): boolean {
+  if (!url.startsWith('/api/')) return false;
+  if (isElectronBackend()) return false;
+  // Never emulate server-only AI or hidden support endpoints locally
+  if (url.startsWith('/api/dev/') || url.startsWith('/api/ai/')) return false;
+  return true;
+}
+
+async function runLocalRouter<T>(
+  url: string,
+  options: RequestInit = {},
+  idempotencyKey?: string
+): Promise<T> {
+  const method = (options.method || 'GET').toUpperCase();
+  try {
+    return await routeLocalApiRequest<T>(url, options, idempotencyKey);
+  } catch (err) {
+    if (err instanceof LocalRouterError) {
+      throw new ApiClientError(err.message, err.status, false, {
+        endpoint: url,
+        method,
+        codeLabel: `LOCAL_${err.status}`,
+      });
+    }
+    throw new ApiClientError(
+      err instanceof Error ? err.message : 'Local database operation failed.',
+      500,
+      false,
+      { endpoint: url, method, codeLabel: 'LOCAL_ERROR' }
+    );
+  }
 }
 
 export function markStaticNoApiHost(): void {
@@ -133,7 +173,10 @@ async function request<T>(
 ): Promise<T> {
   const method = (options.method || 'GET').toUpperCase();
   if (url.startsWith('/api/') && isStaticNoApiHost()) {
-    throw new ApiClientError('Running in local/offline mode (no live backend API on this host).', 0, true, {
+    if (canUseLocalRouter(url)) {
+      return runLocalRouter<T>(url, options, idempotencyKey);
+    }
+    throw new ApiClientError('Endpoint requires a live server backend.', 0, true, {
       endpoint: url,
       method,
       codeLabel: 'STATIC_LOCAL',
@@ -169,12 +212,16 @@ async function request<T>(
       ...(controller ? { signal: controller.signal } : {}),
     });
   } catch (err) {
+    if (canUseLocalRouter(url)) {
+      // Network unreachable on non-Electron host: switch cleanly to Serverless Local+Cloud Mode
+      return runLocalRouter<T>(url, options, idempotencyKey);
+    }
     const isAbort = err instanceof Error && err.name === 'AbortError';
     const isBrowserOffline = typeof navigator !== 'undefined' && !navigator.onLine;
     const codeLabel = isAbort ? 'TIMEOUT' : isBrowserOffline ? 'OFFLINE' : 'CORS/NETWORK';
     const msg = isAbort
-      ? 'Connection timed out. Working in offline mode.'
-      : 'Network unavailable. Working in offline mode.';
+      ? 'Connection timed out. Working in local browser storage.'
+      : 'Network unavailable. Working in local browser storage.';
     throw new ApiClientError(msg, 0, true, { endpoint: url, method, codeLabel });
   } finally {
     if (timer) clearTimeout(timer);
@@ -205,9 +252,16 @@ async function request<T>(
 
   if (!res.ok) {
     const isGatewayDown = res.status === 502 || res.status === 503 || res.status === 504;
-    const isStaticHost = res.status === 404 || res.status === 405 || res.status === 501;
-    // Only set the short cooldown for definitive static-host method errors (405/501),
-    // never for transient 502/503/504 cold starts or single-resource 404s.
+    const isStaticHost =
+      res.status === 405 ||
+      res.status === 501 ||
+      (res.status === 404 && (!parsedOk || looksHtml));
+    // Only engage Serverless Local+Cloud Mode for genuine static-host responses
+    // (405/501, HTML/non-JSON 404), never for live Node API JSON 404s or 401s.
+    if (isStaticHost && canUseLocalRouter(url)) {
+      markStaticNoApiHost();
+      return runLocalRouter<T>(url, options, idempotencyKey);
+    }
     if ((res.status === 405 || res.status === 501) && url.startsWith('/api/')) {
       markStaticNoApiHost();
     }
@@ -215,7 +269,7 @@ async function request<T>(
       typeof json.error === 'string' && json.error.trim()
         ? json.error
         : isStaticHost
-          ? 'No live API backend on this host. Using offline/local mode.'
+          ? 'Local browser storage active (static host).'
           : isGatewayDown
             ? 'Local database service is starting up. Please retry in a moment.'
             : `Request failed (${res.status})`;
@@ -229,8 +283,11 @@ async function request<T>(
     if (url.startsWith('/api/')) {
       markStaticNoApiHost();
     }
+    if (canUseLocalRouter(url)) {
+      return runLocalRouter<T>(url, options, idempotencyKey);
+    }
     throw new ApiClientError(
-      'Running in local/offline mode (no live backend API on this host).',
+      'Local browser storage active (static host).',
       res.status,
       true,
       {
@@ -245,11 +302,20 @@ async function request<T>(
 
 export async function fetchPublicCatalog(): Promise<{ data: PublicCatalogResponse; fromCache: boolean }> {
   if (isStaticNoApiHost()) {
+    try {
+      const localData = await runLocalRouter<PublicCatalogResponse>('/api/catalog/public');
+      if (localData && localData.shop && Array.isArray(localData.products)) {
+        await cachePublicCatalog(localData);
+        return { data: localData, fromCache: true };
+      }
+    } catch {
+      // Fallback to legacy cached catalog below
+    }
     const cached = await readCachedPublicCatalog();
     if (cached && cached.shop && Array.isArray(cached.products)) {
       return { data: cached, fromCache: true };
     }
-    throw new ApiClientError('Running in local/offline mode (no live backend API on this host).', 0, true, {
+    throw new ApiClientError('Local browser storage initialized.', 0, true, {
       endpoint: '/api/catalog/public',
       method: 'GET',
       codeLabel: 'STATIC_LOCAL',
@@ -286,13 +352,6 @@ export async function loginWithPin(
   pin: string
 ): Promise<{ token: string; user: SafeUser; expiresAt: number }> {
   resetStaticNoApiHost();
-  if (isStaticNoApiHost()) {
-    throw new ApiClientError('Running in local/offline mode (no live backend API on this host).', 0, true, {
-      endpoint: '/api/auth/login',
-      method: 'POST',
-      codeLabel: 'STATIC_LOCAL',
-    });
-  }
   const data = await request<{ token: string; user: SafeUser; expiresAt: number }>('/api/auth/login', {
     method: 'POST',
     body: JSON.stringify({ username, pin }),
@@ -303,6 +362,7 @@ export async function loginWithPin(
 
 export async function logoutSession(): Promise<void> {
   if (isStaticNoApiHost()) {
+    await runLocalRouter('/api/auth/logout', { method: 'POST' }).catch(() => {});
     setAuthToken(null);
     return;
   }
@@ -317,7 +377,7 @@ export async function logoutSession(): Promise<void> {
 
 export async function fetchCurrentUser(): Promise<SafeUser | null> {
   if (isStaticNoApiHost()) {
-    return null;
+    return readOfflineAuthSession();
   }
   try {
     const res = await request<{ user: SafeUser }>('/api/auth/me', {}, undefined, 6000);
@@ -501,11 +561,15 @@ export async function fetchStockMovements(): Promise<{ stockMovements: StockMove
 }
 
 export async function flushOfflineSyncQueue(): Promise<{ synced: number; failed: number; remaining: number }> {
-  // Sync queue is disabled in 100% offline local-only mode.
-  return { synced: 0, failed: 0, remaining: 0 };
+  const res = await flushSyncOutbox();
+  return { synced: res.pushed, failed: res.failed, remaining: res.remaining };
 }
 
 export async function exportBackupJson(): Promise<Blob> {
+  if (isStaticNoApiHost()) {
+    const snapshot = await runLocalRouter<Record<string, unknown>>('/api/backup/export', { method: 'GET' });
+    return new Blob([JSON.stringify(snapshot, null, 2)], { type: 'application/json' });
+  }
   const headers: Record<string, string> = { 'X-Requested-With': 'AgriLedger' };
   if (authToken) headers.Authorization = `Bearer ${authToken}`;
   const res = await fetch(resolveApiUrl('/api/backup/export'), {
@@ -513,6 +577,10 @@ export async function exportBackupJson(): Promise<Blob> {
     credentials: 'include',
   });
   if (!res.ok) {
+    if (res.status === 405 || res.status === 501 || res.status === 404) {
+      const snapshot = await runLocalRouter<Record<string, unknown>>('/api/backup/export', { method: 'GET' });
+      return new Blob([JSON.stringify(snapshot, null, 2)], { type: 'application/json' });
+    }
     const text = await res.text();
     let msg = `Backup export failed (${res.status})`;
     try {
@@ -522,6 +590,11 @@ export async function exportBackupJson(): Promise<Blob> {
       // ignore
     }
     throw new ApiClientError(msg, res.status);
+  }
+  const contentType = res.headers.get('content-type') || '';
+  if (contentType.includes('text/html')) {
+    const snapshot = await runLocalRouter<Record<string, unknown>>('/api/backup/export', { method: 'GET' });
+    return new Blob([JSON.stringify(snapshot, null, 2)], { type: 'application/json' });
   }
   return res.blob();
 }

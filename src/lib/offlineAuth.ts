@@ -1,4 +1,5 @@
-import type { InitialOwnerConfig, SafeUser, UserPermissions, UserRole } from '../types/domain.ts';
+import type { InitialOwnerConfig, ManagedUser, SafeUser, UserPermissions, UserRole } from '../types/domain.ts';
+import { idbDelete, idbList, idbPut } from './offlineDb.ts';
 
 const CACHED_STAFF_KEY = 'grafino_cached_staff_v1';
 const OFFLINE_AUTH_SESSION_KEY = 'grafino_offline_auth_user_v1';
@@ -277,3 +278,243 @@ export function clearOfflineAuthSession(): void {
     // Ignore storage restrictions
   }
 }
+
+// ---------------------------------------------------------------------------
+// IndexedDB `users` Store Sync & Offline CRUD Helpers (for dataRouter.ts)
+// ---------------------------------------------------------------------------
+
+function toManagedUser(c: CachedStaffCredential & { isActive?: boolean; createdAt?: string }): ManagedUser {
+  return {
+    id: c.id,
+    name: c.name,
+    username: c.username,
+    role: c.role,
+    isActive: c.isActive !== false,
+    perms: c.role === 'Owner' ? { ...FULL_OWNER_PERMS, ...c.perms } : c.perms,
+    createdAt: c.createdAt || c.updatedAt,
+    updatedAt: c.updatedAt,
+  };
+}
+
+export async function syncUsersToOfflineDb(): Promise<void> {
+  const list = readCachedStaffCredentials();
+  for (const entry of list) {
+    try {
+      await idbPut(
+        'users',
+        entry.id,
+        {
+          id: entry.id,
+          username: entry.username,
+          name: entry.name,
+          role: entry.role,
+          perms: entry.perms,
+          pinHash: entry.pinHash,
+          isActive: true,
+          source: entry.source,
+          updatedAt: entry.updatedAt,
+          ...(entry.resetAt ? { resetAt: entry.resetAt } : {}),
+        },
+        { idempotencyKey: entry.id, updatedAt: entry.updatedAt, skipCloudPush: true }
+      );
+    } catch {
+      // Non-fatal
+    }
+  }
+}
+
+export async function listOfflineUsers(): Promise<ManagedUser[]> {
+  const idbRows = await idbList<CachedStaffCredential & { isActive?: boolean; createdAt?: string }>('users');
+  const localRows = readCachedStaffCredentials();
+  const byUsername = new Map<string, CachedStaffCredential & { isActive?: boolean; createdAt?: string }>();
+
+  for (const r of localRows) {
+    byUsername.set(r.username.toUpperCase(), { ...r, isActive: true });
+  }
+  for (const r of idbRows) {
+    if (!r || typeof r.username !== 'string') continue;
+    const key = r.username.toUpperCase();
+    const prev = byUsername.get(key);
+    const rStamp = Date.parse(r.updatedAt || '') || 0;
+    const pStamp = Date.parse(prev?.updatedAt || '') || 0;
+    if (!prev || rStamp >= pStamp) {
+      byUsername.set(key, r);
+    }
+  }
+
+  return Array.from(byUsername.values()).map(toManagedUser);
+}
+
+export async function createOfflineUser(payload: {
+  name: string;
+  username: string;
+  pin: string;
+  role: UserRole;
+  perms?: Partial<UserPermissions>;
+}): Promise<ManagedUser> {
+  const username = payload.username.trim().toUpperCase();
+  const name = payload.name.trim();
+  const pin = payload.pin.trim();
+  if (!username || username.length < 2) throw new Error('Username must be at least 2 characters.');
+  if (!name) throw new Error('Full name is required.');
+  if (!pin || pin.length < 4) throw new Error('PIN must be at least 4 characters.');
+
+  const existing = await listOfflineUsers();
+  if (existing.some((u) => u.username.toUpperCase() === username)) {
+    throw new Error(`Username "${username}" already exists.`);
+  }
+
+  const nowIso = new Date().toISOString();
+  const id = `usr_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+  const pinHash = await hashPinWithSalt(pin);
+  const defaultPerms: UserPermissions =
+    payload.role === 'Owner'
+      ? { ...FULL_OWNER_PERMS, ...(payload.perms || {}) }
+      : {
+          pos: true,
+          dashboard: payload.role === 'Manager',
+          inventory: payload.role === 'Manager' || payload.role === 'Storekeeper',
+          repack: payload.role !== 'Cashier',
+          expiry_return: payload.role !== 'Cashier',
+          customer_khata: payload.role !== 'Storekeeper',
+          supplier_khata: payload.role !== 'Cashier',
+          ledger: payload.role === 'Manager',
+          payments: payload.role !== 'Storekeeper',
+          expenses: payload.role === 'Manager',
+          grafino_ai: payload.role === 'Manager',
+          trial: payload.role === 'Manager',
+          accounts: payload.role === 'Manager',
+          users_admin: false,
+          audit: payload.role === 'Manager',
+          audit_log: payload.role === 'Manager',
+          purchaseRate: payload.role === 'Manager',
+          view_purchase_rates: payload.role === 'Manager',
+          approve_credit_override: payload.role === 'Manager',
+          unlock: false,
+          unlock_vouchers: false,
+          ...(payload.perms || {}),
+        };
+
+  const entry: CachedStaffCredential = {
+    id,
+    username,
+    name,
+    role: payload.role,
+    perms: defaultPerms,
+    pinHash,
+    updatedAt: nowIso,
+    source: 'online_login',
+  };
+
+  const list = readCachedStaffCredentials();
+  list.push(entry);
+  writeCachedStaffCredentials(list);
+
+  await idbPut(
+    'users',
+    id,
+    { ...entry, isActive: true, createdAt: nowIso },
+    { idempotencyKey: id, updatedAt: nowIso }
+  );
+
+  return toManagedUser({ ...entry, isActive: true, createdAt: nowIso });
+}
+
+export async function updateOfflineUser(
+  id: string,
+  payload: { name?: string; role?: UserRole; isActive?: boolean; perms?: Partial<UserPermissions> }
+): Promise<ManagedUser> {
+  const idbRows = await idbList<CachedStaffCredential & { isActive?: boolean; createdAt?: string }>('users');
+  const list = readCachedStaffCredentials();
+  const idbMatch = idbRows.find((u) => u.id === id);
+  const localIdx = list.findIndex((u) => u.id === id);
+  const base = idbMatch || (localIdx >= 0 ? { ...list[localIdx], isActive: true } : null);
+  if (!base) throw new Error('User not found.');
+
+  const nowIso = new Date().toISOString();
+  const nextRole = payload.role || base.role;
+  const nextPerms: UserPermissions =
+    nextRole === 'Owner'
+      ? { ...FULL_OWNER_PERMS, ...base.perms, ...(payload.perms || {}) }
+      : { ...base.perms, ...(payload.perms || {}) };
+
+  const updated: CachedStaffCredential & { isActive?: boolean; createdAt?: string } = {
+    ...base,
+    name: payload.name !== undefined ? payload.name.trim() || base.name : base.name,
+    role: nextRole,
+    perms: nextPerms,
+    isActive: payload.isActive !== undefined ? payload.isActive : base.isActive !== false,
+    updatedAt: nowIso,
+  };
+
+  if (localIdx >= 0) {
+    list[localIdx] = {
+      id: updated.id,
+      username: updated.username,
+      name: updated.name,
+      role: updated.role,
+      perms: updated.perms,
+      pinHash: updated.pinHash,
+      updatedAt: updated.updatedAt,
+      source: updated.source,
+    };
+    writeCachedStaffCredentials(list);
+  }
+  await idbPut('users', id, { ...updated }, { idempotencyKey: id, updatedAt: nowIso });
+  return toManagedUser(updated);
+}
+
+export async function resetOfflineUserPin(id: string, newPin: string): Promise<void> {
+  const cleanPin = newPin.trim();
+  if (!cleanPin || cleanPin.length < 4) throw new Error('PIN must be at least 4 characters.');
+  const pinHash = await hashPinWithSalt(cleanPin);
+  const nowIso = new Date().toISOString();
+
+  const idbRows = await idbList<CachedStaffCredential & { isActive?: boolean }>('users');
+  const list = readCachedStaffCredentials();
+  const localIdx = list.findIndex((u) => u.id === id);
+  const idbMatch = idbRows.find((u) => u.id === id);
+  const base = idbMatch || (localIdx >= 0 ? list[localIdx] : null);
+  if (!base) throw new Error('User not found.');
+
+  if (localIdx >= 0) {
+    list[localIdx] = { ...list[localIdx], pinHash, updatedAt: nowIso, resetAt: nowIso };
+    writeCachedStaffCredentials(list);
+  }
+  await idbPut('users', id, { ...base, pinHash, updatedAt: nowIso, resetAt: nowIso }, { idempotencyKey: id, updatedAt: nowIso });
+}
+
+export async function toggleOfflineUserActive(id: string): Promise<{ ok: boolean; isActive: boolean }> {
+  const list = await listOfflineUsers();
+  const match = list.find((u) => u.id === id);
+  if (!match) throw new Error('User not found.');
+  const nextActive = !match.isActive;
+  await updateOfflineUser(id, { isActive: nextActive });
+  return { ok: true, isActive: nextActive };
+}
+
+export async function deleteOfflineUser(id: string): Promise<void> {
+  const list = readCachedStaffCredentials();
+  const filtered = list.filter((u) => u.id !== id);
+  if (filtered.length !== list.length) {
+    writeCachedStaffCredentials(filtered);
+  }
+  await idbDelete('users', id);
+}
+
+export async function verifyAnyOfflineOwnerPin(pin: string): Promise<{ ok: boolean; ownerName: string }> {
+  const cleanPin = pin.trim();
+  if (!cleanPin) return { ok: false, ownerName: '' };
+  const localOwners = readCachedStaffCredentials().filter((c) => c.role === 'Owner');
+  const idbOwners = (await idbList<CachedStaffCredential & { isActive?: boolean }>('users')).filter(
+    (c) => c.role === 'Owner' && c.isActive !== false
+  );
+  const candidates = [...localOwners, ...idbOwners];
+  for (const owner of candidates) {
+    if (owner.pinHash && (await verifyPinAgainstHash(cleanPin, owner.pinHash))) {
+      return { ok: true, ownerName: owner.name || owner.username };
+    }
+  }
+  return { ok: false, ownerName: '' };
+}
+
