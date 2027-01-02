@@ -84,21 +84,36 @@ function emitWriteEvent(event: OfflineWriteEvent): void {
 const LICENSE_SESSION_KEY = 'agriledger_license_session_v2';
 
 /**
- * Resolves the active tenant namespace (`shopId` or `licenseKey` or `'local_default'`)
- * without importing license.ts (prevents circular dependencies).
+ * Canonical normalized tenant path segment used across Windows, Web, and APK.
+ * Always prefers `licenseKey.trim().toLowerCase()` (e.g. `agri-6kb4-hzqa`),
+ * falling back to `shopId.trim().toLowerCase()` so there is never a case or
+ * prefix mismatch between devices.
+ */
+export function normalizeShopId(rawShopId?: string | null, licenseKey?: string | null): string {
+  const cleanKey = (licenseKey || '').trim().toLowerCase();
+  if (cleanKey) return cleanKey.replace(/[^a-z0-9_-]/g, '-');
+  const cleanShop = (rawShopId || '').trim().toLowerCase();
+  if (cleanShop) {
+    const stripped = cleanShop.startsWith('lic_') ? cleanShop.slice(4) : cleanShop;
+    if (stripped) return stripped.replace(/[^a-z0-9_-]/g, '-');
+  }
+  return 'local_default';
+}
+
+/**
+ * Resolves the active canonical tenant namespace without importing license.ts
+ * (prevents circular dependencies).
  */
 export function resolveActiveShopNamespace(overrideShopId?: string | null): string {
-  const override = (overrideShopId || '').trim();
-  if (override) return override;
+  if (overrideShopId && overrideShopId.trim()) {
+    return normalizeShopId(overrideShopId);
+  }
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
       const raw = window.localStorage.getItem(LICENSE_SESSION_KEY);
       if (raw) {
         const parsed = JSON.parse(raw) as { shopId?: string; licenseKey?: string };
-        const shopId = typeof parsed?.shopId === 'string' ? parsed.shopId.trim() : '';
-        if (shopId) return shopId;
-        const licenseKey = typeof parsed?.licenseKey === 'string' ? parsed.licenseKey.trim().toUpperCase() : '';
-        if (licenseKey) return `lic_${licenseKey}`;
+        return normalizeShopId(parsed?.shopId, parsed?.licenseKey);
       }
     }
   } catch {

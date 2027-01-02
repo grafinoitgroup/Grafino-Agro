@@ -11,6 +11,7 @@ import {
 import {
   ensureClientAuthSignedIn,
   getActiveClientProjectId,
+  getClientAuthUid,
   getClientDb,
   isClientFirebaseActive,
   reportClientPermissionError,
@@ -23,6 +24,7 @@ import {
   idbList,
   listOutboxItems,
   markOutboxItemFailed,
+  normalizeShopId,
   registerOfflineDbWriteListener,
   removeOutboxItem,
   type OfflineCollectionName,
@@ -47,11 +49,73 @@ export const BIDIRECTIONAL_COLLECTIONS = [
   'accounts',
   'vouchers',
   'expenses',
+  'cash_shifts',
   'settings',
 ] as const;
 
 export type RealtimeCollectionName = (typeof REALTIME_COLLECTIONS)[number];
 export type BidirectionalCollectionName = (typeof BIDIRECTIONAL_COLLECTIONS)[number];
+
+export interface LastSyncErrorInfo {
+  op: 'push' | 'pull' | 'listener' | 'auth';
+  collection: string;
+  code: string;
+  shopId: string;
+  uid: string | null;
+  message: string;
+  ts: string;
+}
+
+let lastSyncError: LastSyncErrorInfo | null = null;
+
+export function getLastSyncError(): LastSyncErrorInfo | null {
+  return lastSyncError;
+}
+
+export function clearLastSyncError(): void {
+  if (!lastSyncError) return;
+  lastSyncError = null;
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('grafino:sync-error', { detail: null }));
+  }
+}
+
+function recordSyncError(
+  op: LastSyncErrorInfo['op'],
+  collectionName: string,
+  shopId: string,
+  err: unknown
+): LastSyncErrorInfo {
+  const code =
+    typeof (err as { code?: unknown })?.code === 'string'
+      ? (err as { code: string }).code
+      : 'SYNC_ERROR';
+  const rawMessage = err instanceof Error ? err.message : String(err);
+  const info: LastSyncErrorInfo = {
+    op,
+    collection: collectionName,
+    code,
+    shopId,
+    uid: getClientAuthUid(),
+    message: rawMessage,
+    ts: new Date().toISOString(),
+  };
+  lastSyncError = info;
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('grafino:sync-error', { detail: info }));
+  }
+  return info;
+}
+
+/**
+ * Always resolves the canonical normalized Firestore shop path segment
+ * (`licenseKey.trim().toLowerCase()`, e.g. `agri-6kb4-hzqa`).
+ */
+export function resolveCanonicalSyncShopId(session: LicenseSession | null | undefined): string {
+  if (!session) return '';
+  const norm = normalizeShopId(session.shopId, session.licenseKey);
+  return norm === 'local_default' ? '' : norm;
+}
 
 /** Maps local offlineDb collection names to legacy realtime mirror collection names. */
 function mapToRealtimeEventCollection(col: string): RealtimeCollectionName | null {
@@ -123,7 +187,7 @@ export function isCloudSyncSessionActive(session: LicenseSession | null | undefi
     session &&
       session.mode === 'licensed' &&
       session.cloudSyncEnabled &&
-      session.shopId &&
+      resolveCanonicalSyncShopId(session) &&
       isClientFirebaseActive()
   );
 }
@@ -195,7 +259,7 @@ async function mergeDocsLocally(
   shopId?: string
 ): Promise<number> {
   if (incoming.length === 0) return 0;
-  const cleanShopId = shopId?.trim() || undefined;
+  const cleanShopId = shopId?.trim() ? normalizeShopId(shopId) : undefined;
   let merged = 0;
 
   // 1. Write into primary multi-tenant offlineDb (skipCloudPush to avoid echo loop)
@@ -281,7 +345,7 @@ export async function readRealtimeCollection<T = Record<string, unknown>>(
   storeName: RealtimeCollectionName,
   shopId?: string
 ): Promise<T[]> {
-  const cleanShopId = shopId?.trim() || undefined;
+  const cleanShopId = shopId?.trim() ? normalizeShopId(shopId) : undefined;
   const map = new Map<string, Record<string, unknown>>();
 
   // Read from legacy mirror DB first
@@ -468,17 +532,21 @@ function sanitizeForFirestore(input: Record<string, unknown>): Record<string, un
 }
 
 async function pushWriteEventToCloud(event: OfflineWriteEvent, session: LicenseSession | null): Promise<boolean> {
-  if (!isCloudSyncSessionActive(session) || !session?.shopId) return false;
+  const shopId = resolveCanonicalSyncShopId(session);
+  if (!isCloudSyncSessionActive(session) || !shopId || !session) return false;
   if (typeof navigator !== 'undefined' && !navigator.onLine) return false;
   const db = getClientDb();
   if (!db) return false;
 
-  const authCheck = await ensureClientAuthSignedIn({ shopId: session.shopId });
-  if (!authCheck.ok) return false;
+  const authCheck = await ensureClientAuthSignedIn({ shopId, licenseKey: session.licenseKey });
+  if (!authCheck.ok) {
+    recordSyncError('auth', event.collection, shopId, authCheck.error || 'Client Firebase Auth required');
+    return false;
+  }
 
   const safeDocId = (event.docId || event.idempotencyKey).replace(/\//g, '_');
   const colName = event.collection;
-  const docPath = `shops/${session.shopId}`;
+  const docPath = `shops/${shopId}`;
 
   try {
     if (event.operation === 'delete') {
@@ -487,12 +555,14 @@ async function pushWriteEventToCloud(event: OfflineWriteEvent, session: LicenseS
       if (colName === 'vouchers') {
         await deleteDoc(doc(db, docPath, 'transactions', safeDocId)).catch(() => {});
       }
+      clearLastSyncError();
       return true;
     }
 
     const body = sanitizeForFirestore({
       ...(event.record || {}),
       id: event.docId,
+      shopId,
       idempotencyKey: event.idempotencyKey,
       idempotency_key: event.idempotencyKey,
       updatedAt: event.updatedAt,
@@ -508,9 +578,11 @@ async function pushWriteEventToCloud(event: OfflineWriteEvent, session: LicenseS
       await setDoc(doc(db, docPath, 'shop_settings', 'primary'), body, { merge: true }).catch(() => {});
     }
 
+    clearLastSyncError();
     return true;
   } catch (err) {
-    reportClientPermissionError(err, session.shopId);
+    reportClientPermissionError(err, shopId);
+    recordSyncError('push', colName, shopId, err);
     return false;
   }
 }
@@ -521,8 +593,9 @@ export function initRealtimeOutboxHook(): void {
 
   registerOfflineDbWriteListener((event) => {
     const session = readActiveLicenseSession();
-    // Skip pushing audit logs or local-only sessions if cloud sync is disabled
-    if (!session || session.mode !== 'licensed' || !session.cloudSyncEnabled || !session.shopId) {
+    const shopId = resolveCanonicalSyncShopId(session);
+    // Skip pushing local-only sessions if cloud sync is disabled
+    if (!session || session.mode !== 'licensed' || !session.cloudSyncEnabled || !shopId) {
       return;
     }
     const payload = event.record ? sanitizeForFirestore(event.record) : {};
@@ -531,7 +604,7 @@ export function initRealtimeOutboxHook(): void {
     void pushWriteEventToCloud(event, session).then((ok) => {
       if (!ok) {
         void enqueueOutboxItem({
-          shopId: session.shopId,
+          shopId,
           collection: event.collection,
           docId: event.docId,
           operation: event.operation,
@@ -573,12 +646,13 @@ export async function flushSyncOutbox(sessionOverride?: LicenseSession | null): 
   remaining: number;
 }> {
   const session = sessionOverride ?? readActiveLicenseSession();
-  if (flushingOutbox || !isCloudSyncSessionActive(session) || !session?.shopId) {
-    const pending = await listOutboxItems(session?.shopId);
+  const shopId = resolveCanonicalSyncShopId(session);
+  if (flushingOutbox || !isCloudSyncSessionActive(session) || !shopId) {
+    const pending = await listOutboxItems(shopId || undefined);
     return { pushed: 0, failed: 0, remaining: pending.length };
   }
   if (typeof navigator !== 'undefined' && !navigator.onLine) {
-    const pending = await listOutboxItems(session.shopId);
+    const pending = await listOutboxItems(shopId);
     return { pushed: 0, failed: 0, remaining: pending.length };
   }
 
@@ -586,38 +660,39 @@ export async function flushSyncOutbox(sessionOverride?: LicenseSession | null): 
   let pushed = 0;
   let failed = 0;
   try {
-    const items = await listOutboxItems(session.shopId);
+    const items = await listOutboxItems(shopId);
     for (const item of items) {
       const ok = await pushWriteEventToCloud(
         {
-          shopId: item.shopId,
+          shopId,
           collection: item.collection,
           docId: item.docId,
           operation: item.operation,
-          record: item.operation === 'upsert'
-            ? {
-                ...item.payload,
-                id: item.docId,
-                shopId: item.shopId,
-                updatedAt: item.updatedAt,
-                idempotencyKey: item.idempotencyKey,
-                _storageKey: `${item.shopId}::${item.docId}`,
-              }
-            : undefined,
+          record:
+            item.operation === 'upsert'
+              ? {
+                  ...item.payload,
+                  id: item.docId,
+                  shopId,
+                  updatedAt: item.updatedAt,
+                  idempotencyKey: item.idempotencyKey,
+                  _storageKey: `${shopId}::${item.docId}`,
+                }
+              : undefined,
           idempotencyKey: item.idempotencyKey,
           updatedAt: item.updatedAt,
         },
         session
       );
       if (ok) {
-        await removeOutboxItem(item.id, item.shopId);
+        await removeOutboxItem(item.id, shopId);
         pushed++;
       } else {
-        await markOutboxItemFailed(item.id, 'Sync deferred', item.shopId);
+        await markOutboxItemFailed(item.id, lastSyncError?.message || 'Sync deferred', shopId);
         failed++;
       }
     }
-    const remaining = (await listOutboxItems(session.shopId)).length;
+    const remaining = (await listOutboxItems(shopId)).length;
     return { pushed, failed, remaining };
   } finally {
     flushingOutbox = false;
@@ -634,8 +709,9 @@ export async function pullAllCollectionsFromCloud(
   sessionOverride?: LicenseSession | null
 ): Promise<{ ok: boolean; mergedTotal: number; collections: Record<string, number> }> {
   const session = sessionOverride ?? readActiveLicenseSession();
+  const shopId = resolveCanonicalSyncShopId(session);
   const counts: Record<string, number> = {};
-  if (!isCloudSyncSessionActive(session) || !session?.shopId) {
+  if (!isCloudSyncSessionActive(session) || !shopId || !session) {
     return { ok: false, mergedTotal: 0, collections: counts };
   }
   if (typeof navigator !== 'undefined' && !navigator.onLine) {
@@ -645,10 +721,13 @@ export async function pullAllCollectionsFromCloud(
   const db = getClientDb();
   if (!db) return { ok: false, mergedTotal: 0, collections: counts };
 
-  const authCheck = await ensureClientAuthSignedIn({ shopId: session.shopId });
-  if (!authCheck.ok) return { ok: false, mergedTotal: 0, collections: counts };
+  const authCheck = await ensureClientAuthSignedIn({ shopId, licenseKey: session.licenseKey });
+  if (!authCheck.ok) {
+    recordSyncError('auth', 'members', shopId, authCheck.error || 'Client Firebase Auth required');
+    return { ok: false, mergedTotal: 0, collections: counts };
+  }
 
-  const shopPath = `shops/${session.shopId}`;
+  const shopPath = `shops/${shopId}`;
   let mergedTotal = 0;
 
   const emitMerged = (
@@ -661,10 +740,11 @@ export async function pullAllCollectionsFromCloud(
         collection: colName,
         mergedCount,
         updatedAt: new Date().toISOString(),
-        shopId: session.shopId,
+        shopId,
         records,
       };
       window.dispatchEvent(new CustomEvent('grafino:realtime-sync', { detail: evt }));
+      window.dispatchEvent(new CustomEvent('grafino:data-synced', { detail: evt }));
     }
   };
 
@@ -686,7 +766,7 @@ export async function pullAllCollectionsFromCloud(
           .map((row) => ({ id: String(row.id || row.name || ''), data: row }))
           .filter((x) => x.id.length > 0);
         if (items.length > 0) {
-          const m = await mergeDocsLocally(col, items, session.shopId);
+          const m = await mergeDocsLocally(col, items, shopId);
           counts[col] = (counts[col] || 0) + m;
           mergedTotal += m;
           const rtCol = mapToRealtimeEventCollection(col);
@@ -695,16 +775,14 @@ export async function pullAllCollectionsFromCloud(
       }
     }
   } catch (err) {
-    reportClientPermissionError(err, session.shopId);
+    reportClientPermissionError(err, shopId);
+    recordSyncError('pull', 'snapshots', shopId, err);
   }
 
-  // Pull all bidirectional + legacy operational collections
-  const colsToPull: string[] = [
-    ...BIDIRECTIONAL_COLLECTIONS,
-    'transactions',
-    'shop_settings',
-    'cash_shifts',
-  ];
+  // Pull all 9 canonical collections + legacy aliases (`transactions`, `shop_settings`)
+  const colsToPull: string[] = Array.from(
+    new Set<string>([...BIDIRECTIONAL_COLLECTIONS, 'transactions', 'shop_settings'])
+  );
   await Promise.all(
     colsToPull.map(async (colName) => {
       try {
@@ -716,7 +794,7 @@ export async function pullAllCollectionsFromCloud(
         }));
         const offlineTarget = mapToOfflineCollection(colName);
         if (!offlineTarget) return;
-        const m = await mergeDocsLocally(offlineTarget, items, session.shopId);
+        const m = await mergeDocsLocally(offlineTarget, items, shopId);
         counts[offlineTarget] = (counts[offlineTarget] || 0) + m;
         mergedTotal += m;
         const rtCol = mapToRealtimeEventCollection(colName);
@@ -724,10 +802,19 @@ export async function pullAllCollectionsFromCloud(
           emitMerged(rtCol, items, m);
         }
       } catch (err) {
-        reportClientPermissionError(err, session.shopId);
+        reportClientPermissionError(err, shopId);
+        recordSyncError('pull', colName, shopId, err);
       }
     })
   );
+
+  if (mergedTotal > 0 && typeof window !== 'undefined') {
+    window.dispatchEvent(
+      new CustomEvent('grafino:data-synced', {
+        detail: { shopId, mergedTotal, collections: counts, updatedAt: new Date().toISOString() },
+      })
+    );
+  }
 
   saveLocalCloudSyncPrefs({
     firebaseEnabled: true,
@@ -738,7 +825,7 @@ export async function pullAllCollectionsFromCloud(
 }
 
 /**
- * Starts realtime Firestore onSnapshot listeners across 2 devices sharing the
+ * Starts realtime Firestore onSnapshot listeners across devices sharing the
  * same Client BYOF Firebase project (`shops/{shopId}/{collection}`).
  *
  * SAFETY GUARANTEES:
@@ -750,14 +837,15 @@ export function startRealtimeClientSync(
   session: LicenseSession | null,
   onMerged?: (evt: RealtimeMergedEvent) => void
 ): () => void {
-  if (!isCloudSyncSessionActive(session) || !session?.shopId) {
+  const shopId = resolveCanonicalSyncShopId(session);
+  if (!isCloudSyncSessionActive(session) || !shopId || !session) {
     return () => {};
   }
 
   const db = getClientDb();
   if (!db) return () => {};
 
-  const shopPath = `shops/${session.shopId}`;
+  const shopPath = `shops/${shopId}`;
   const unsubs: Unsubscribe[] = [];
   let cancelled = false;
 
@@ -770,24 +858,30 @@ export function startRealtimeClientSync(
       collection: colName,
       mergedCount,
       updatedAt: new Date().toISOString(),
-      shopId: session.shopId,
+      shopId,
       records,
     };
     onMerged?.(evt);
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('grafino:realtime-sync', { detail: evt }));
+      window.dispatchEvent(new CustomEvent('grafino:data-synced', { detail: evt }));
     }
   };
 
-  void ensureClientAuthSignedIn({ shopId: session.shopId }).then((authCheck) => {
-    if (cancelled || !authCheck.ok) return;
+  void ensureClientAuthSignedIn({ shopId, licenseKey: session.licenseKey }).then((authCheck) => {
+    if (cancelled || !authCheck.ok) {
+      if (!cancelled && !authCheck.ok) {
+        recordSyncError('auth', 'members', shopId, authCheck.error || 'Client Firebase Auth required');
+      }
+      return;
+    }
 
     // Drain any offline writes queued before reconnection & pull latest cloud records
     void flushSyncOutbox(session);
     void pullAllCollectionsFromCloud(session);
 
     const watchCols = Array.from(
-      new Set<string>([...REALTIME_COLLECTIONS, ...BIDIRECTIONAL_COLLECTIONS, 'cash_shifts'])
+      new Set<string>([...BIDIRECTIONAL_COLLECTIONS, ...REALTIME_COLLECTIONS])
     );
 
     for (const colName of watchCols) {
@@ -811,18 +905,25 @@ export function startRealtimeClientSync(
             if (addedOrModified.length === 0) return;
 
             const offlineTarget = mapToOfflineCollection(colName) || (colName as RealtimeCollectionName);
-            void mergeDocsLocally(offlineTarget, addedOrModified, session.shopId).then((mergedCount) => {
+            void mergeDocsLocally(offlineTarget, addedOrModified, shopId).then((mergedCount) => {
               if (!cancelled) {
                 const rtCol = mapToRealtimeEventCollection(colName);
                 if (rtCol) {
                   emitMerged(rtCol, addedOrModified, mergedCount);
+                } else if (typeof window !== 'undefined') {
+                  window.dispatchEvent(
+                    new CustomEvent('grafino:data-synced', {
+                      detail: { shopId, collection: offlineTarget, mergedCount, updatedAt: new Date().toISOString() },
+                    })
+                  );
                 }
               }
             });
           },
           (err) => {
-            // Surface permission UID/path in Settings without interrupting offline POS
-            reportClientPermissionError(err, session.shopId);
+            // Surface permission UID/path & exact sync error in Settings without interrupting offline POS
+            reportClientPermissionError(err, shopId);
+            recordSyncError('listener', colName, shopId, err);
           }
         );
         unsubs.push(unsub);
@@ -855,24 +956,31 @@ export async function pushRealtimeDoc(
   payload: Record<string, unknown>,
   idempotencyKey?: string
 ): Promise<boolean> {
-  if (!isCloudSyncSessionActive(session) || !session?.shopId) {
+  const shopId = resolveCanonicalSyncShopId(session);
+  if (!isCloudSyncSessionActive(session) || !shopId || !session) {
     return false;
   }
   const db = getClientDb();
   if (!db) return false;
   if (typeof navigator !== 'undefined' && !navigator.onLine) return false;
 
-  const authCheck = await ensureClientAuthSignedIn({ shopId: session.shopId });
-  if (!authCheck.ok) return false;
+  const authCheck = await ensureClientAuthSignedIn({ shopId, licenseKey: session.licenseKey });
+  if (!authCheck.ok) {
+    recordSyncError('auth', colName, shopId, authCheck.error || 'Client Firebase Auth required');
+    return false;
+  }
 
-  const key = (idempotencyKey || (payload.idempotencyKey as string) || (payload.idempotency_key as string) || docId).trim();
+  const key = (idempotencyKey || (payload.idempotencyKey as string) || (payload.idempotency_key as string) || docId)
+    .trim()
+    .replace(/\//g, '_');
   const nowIso = new Date().toISOString();
   try {
     await setDoc(
-      doc(db, `shops/${session.shopId}`, colName, key),
+      doc(db, `shops/${shopId}`, colName, key),
       sanitizeForFirestore({
         ...payload,
         id: payload.id || docId,
+        shopId,
         idempotency_key: key,
         idempotencyKey: key,
         updatedAt: nowIso,
@@ -880,9 +988,11 @@ export async function pushRealtimeDoc(
       }),
       { merge: true }
     );
+    clearLastSyncError();
     return true;
   } catch (err) {
-    reportClientPermissionError(err, session.shopId);
+    reportClientPermissionError(err, shopId);
+    recordSyncError('push', colName, shopId, err);
     return false;
   }
 }
@@ -945,7 +1055,7 @@ export function saveLocalShopProfile(shop: Omit<ShopSettings, 'seq'>): void {
         },
       },
     ],
-    session?.shopId
+    resolveCanonicalSyncShopId(session) || undefined
   );
 }
 
@@ -985,22 +1095,26 @@ export async function buildClientRetentionBundleFromMirror(
   session: LicenseSession | null,
   cutoffDateOverride?: string
 ): Promise<CloudRetentionBundle> {
-  const shopId = session?.shopId?.trim() || 'default';
+  const shopId = resolveCanonicalSyncShopId(session) || 'local_default';
   const nowIso = new Date().toISOString();
   const cutoffDate =
     cutoffDateOverride && /^\d{4}-\d{2}-\d{2}$/.test(cutoffDateOverride.trim())
       ? cutoffDateOverride.trim()
       : computeRollingCutoffDate(6);
 
-  const [accounts, products, batches, transactions, expenses, shopSettingsRows, stores] = await Promise.all([
-    readRealtimeCollection<Record<string, unknown>>('accounts', shopId),
-    readRealtimeCollection<Record<string, unknown>>('products', shopId),
-    readRealtimeCollection<Record<string, unknown>>('batches', shopId),
-    readRealtimeCollection<Record<string, unknown>>('transactions', shopId),
-    readRealtimeCollection<Record<string, unknown>>('expenses', shopId),
-    readRealtimeCollection<Record<string, unknown>>('shop_settings', shopId),
-    idbList<Record<string, unknown>>('stores', shopId),
-  ]);
+  const [accounts, products, batches, transactions, expenses, shopSettingsRows, stores, categories, vouchers, cashShifts] =
+    await Promise.all([
+      readRealtimeCollection<Record<string, unknown>>('accounts', shopId),
+      readRealtimeCollection<Record<string, unknown>>('products', shopId),
+      readRealtimeCollection<Record<string, unknown>>('batches', shopId),
+      readRealtimeCollection<Record<string, unknown>>('transactions', shopId),
+      readRealtimeCollection<Record<string, unknown>>('expenses', shopId),
+      readRealtimeCollection<Record<string, unknown>>('shop_settings', shopId),
+      idbList<Record<string, unknown>>('stores', shopId),
+      idbList<Record<string, unknown>>('categories', shopId),
+      idbList<Record<string, unknown>>('vouchers', shopId),
+      idbList<Record<string, unknown>>('cash_shifts', shopId),
+    ]);
 
   const recentTransactions: CloudRetentionBundle['recentTransactions'] = [];
   const seenTxKeys = new Set<string>();
@@ -1101,6 +1215,9 @@ export async function buildClientRetentionBundleFromMirror(
       updatedAt: nowIso,
     },
     batches,
+    categories,
+    vouchers,
+    cashShifts,
     shopSettings,
     localStats: {
       totalLocalTransactions: transactions.length,

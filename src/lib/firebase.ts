@@ -95,12 +95,34 @@ export interface CloudRetentionBundle {
     updatedAt: string;
   };
   batches?: Array<Record<string, unknown>>;
+  categories?: Array<Record<string, unknown>>;
+  vouchers?: Array<Record<string, unknown>>;
+  cashShifts?: Array<Record<string, unknown>>;
   shopSettings?: Record<string, unknown>;
   localStats: {
     totalLocalTransactions: number;
     olderThanCutoffLocalTransactions: number;
     totalLocalExpenses: number;
   };
+}
+
+/**
+ * Canonical normalized tenant ID used across Windows, Web, and APK.
+ * Always prefers `licenseKey.trim().toLowerCase()` (e.g. `agri-6kb4-hzqa`).
+ */
+export function normalizeTenantShopId(rawShopId?: string | null, licenseKey?: string | null): string {
+  const cleanKey = (licenseKey || '').trim().toLowerCase();
+  if (cleanKey) return cleanKey.replace(/[^a-z0-9_-]/g, '-');
+  const cleanShop = (rawShopId || '').trim().toLowerCase();
+  if (cleanShop) {
+    const stripped = cleanShop.startsWith('lic_') ? cleanShop.slice(4) : cleanShop;
+    if (stripped) return stripped.replace(/[^a-z0-9_-]/g, '-');
+  }
+  return '';
+}
+
+export function getClientAuthUid(): string | null {
+  return clientAuth?.currentUser?.uid || null;
 }
 
 export const REQUIRED_FIREBASE_CONFIG_KEYS: Array<keyof ClientFirebaseConfig> = [
@@ -547,7 +569,7 @@ export function reportClientPermissionError(err: unknown, shopId?: string): Clie
     return null;
   }
   const uid = clientAuth?.currentUser?.uid || undefined;
-  const cleanShop = shopId?.trim() || undefined;
+  const cleanShop = normalizeTenantShopId(shopId) || undefined;
   const memberPath = cleanShop && uid ? `shops/${cleanShop}/members/${uid}` : undefined;
   const issue: ClientAuthIssue = {
     code: 'permission_denied',
@@ -573,6 +595,7 @@ export function reportClientPermissionError(err: unknown, shopId?: string): Clie
  */
 export async function ensureClientAuthSignedIn(options?: {
   shopId?: string;
+  licenseKey?: string;
 }): Promise<{ ok: boolean; user: User | null; error?: string; issue?: ClientAuthIssue }> {
   if (!clientApp || !clientAuth || !clientDb) {
     const issue: ClientAuthIssue = {
@@ -626,7 +649,7 @@ export async function ensureClientAuthSignedIn(options?: {
     }
   }
 
-  const shopId = options?.shopId?.trim();
+  const shopId = normalizeTenantShopId(options?.shopId, options?.licenseKey);
   if (shopId) {
     const memberPath = `shops/${shopId}/members/${user.uid}`;
     try {
@@ -728,17 +751,18 @@ export async function syncAndPruneFirebaseRetention(
   if (typeof navigator !== 'undefined' && !navigator.onLine) {
     throw new Error('Internet is offline. Cloud sync skipped; local data remains untouched.');
   }
-  if (!bundle?.shopId) {
+  const normalizedShopId = normalizeTenantShopId(bundle?.shopId);
+  if (!normalizedShopId) {
     throw new Error('Missing shopId in retention bundle.');
   }
 
-  const authCheck = await ensureClientAuthSignedIn({ shopId: bundle.shopId });
+  const authCheck = await ensureClientAuthSignedIn({ shopId: normalizedShopId });
   if (!authCheck.ok) {
     throw new Error(authCheck.error || 'Client Firebase Auth required before syncing.');
   }
 
   const db = clientDb;
-  const shopPath = `shops/${bundle.shopId}`;
+  const shopPath = `shops/${normalizedShopId}`;
   const nowIso = new Date().toISOString();
   const MAX_BATCH = 400;
 
@@ -816,7 +840,7 @@ export async function syncAndPruneFirebaseRetention(
     // 4b. Non-destructively upsert operational collections so realtime onSnapshot clients
     //     (mobile APK / web) hydrate accounts, products, batches, and shop_settings directly.
     const upsertOperationalCollection = async (
-      colName: 'accounts' | 'products' | 'batches',
+      colName: 'stores' | 'categories' | 'accounts' | 'products' | 'batches' | 'vouchers' | 'cash_shifts',
       rows: Array<Record<string, unknown>>
     ) => {
       for (let i = 0; i < rows.length; i += MAX_BATCH) {
@@ -830,13 +854,15 @@ export async function syncAndPruneFirebaseRetention(
             (typeof row.idempotencyKey === 'string' && row.idempotencyKey.trim()) ||
             rawId;
           if (!docKey) continue;
+          const safeDocKey = docKey.replace(/\//g, '_');
           batch.set(
-            doc(db, shopPath, colName, docKey),
+            doc(db, shopPath, colName, safeDocKey),
             {
               ...row,
-              id: rawId || docKey,
-              idempotency_key: docKey,
-              updatedAt: nowIso,
+              id: rawId || safeDocKey,
+              idempotencyKey: safeDocKey,
+              idempotency_key: safeDocKey,
+              updatedAt: (typeof row.updatedAt === 'string' && row.updatedAt) || nowIso,
               syncedAt: nowIso,
             },
             { merge: true }
@@ -847,6 +873,12 @@ export async function syncAndPruneFirebaseRetention(
       }
     };
 
+    if (Array.isArray(bundle.masterSnapshot?.stores) && bundle.masterSnapshot.stores.length > 0) {
+      await upsertOperationalCollection('stores', bundle.masterSnapshot.stores);
+    }
+    if (Array.isArray(bundle.categories) && bundle.categories.length > 0) {
+      await upsertOperationalCollection('categories', bundle.categories);
+    }
     if (Array.isArray(bundle.masterSnapshot?.accounts) && bundle.masterSnapshot.accounts.length > 0) {
       await upsertOperationalCollection('accounts', bundle.masterSnapshot.accounts);
     }
@@ -856,18 +888,25 @@ export async function syncAndPruneFirebaseRetention(
     if (Array.isArray(bundle.batches) && bundle.batches.length > 0) {
       await upsertOperationalCollection('batches', bundle.batches);
     }
+    if (Array.isArray(bundle.vouchers) && bundle.vouchers.length > 0) {
+      await upsertOperationalCollection('vouchers', bundle.vouchers);
+    } else if (Array.isArray(bundle.recentTransactions) && bundle.recentTransactions.length > 0) {
+      await upsertOperationalCollection('vouchers', bundle.recentTransactions);
+    }
+    if (Array.isArray(bundle.cashShifts) && bundle.cashShifts.length > 0) {
+      await upsertOperationalCollection('cash_shifts', bundle.cashShifts);
+    }
     if (bundle.shopSettings && typeof bundle.shopSettings === 'object') {
-      await setDoc(
-        doc(db, shopPath, 'shop_settings', 'primary'),
-        {
-          ...bundle.shopSettings,
-          id: 'primary',
-          idempotency_key: 'primary',
-          updatedAt: nowIso,
-          syncedAt: nowIso,
-        },
-        { merge: true }
-      );
+      const settingsPayload = {
+        ...bundle.shopSettings,
+        id: 'primary',
+        idempotencyKey: 'primary',
+        idempotency_key: 'primary',
+        updatedAt: nowIso,
+        syncedAt: nowIso,
+      };
+      await setDoc(doc(db, shopPath, 'shop_settings', 'primary'), settingsPayload, { merge: true });
+      await setDoc(doc(db, shopPath, 'settings', 'primary'), settingsPayload, { merge: true });
     }
 
     // 5. One-way cloud prune: delete cloud docs strictly older than a valid past cutoffDate.
@@ -919,7 +958,7 @@ export async function syncAndPruneFirebaseRetention(
       estimatedCloudBytes: bundle.estimatedBytes,
     });
   } catch (err) {
-    const issue = reportClientPermissionError(err, bundle.shopId);
+    const issue = reportClientPermissionError(err, normalizedShopId);
     if (issue) {
       throw new Error(issue.message);
     }

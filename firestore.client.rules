@@ -119,15 +119,19 @@ service cloud.firestore {
       }
       match /stores/{docId} {
         allow read: if isTenantStaff(shopId);
-        allow create, update, delete: if isSignedIn()
-          && hasTenantRole(shopId, ['Owner', 'Manager'])
-          && hasNoSecretFields(request.resource.data);
+        allow create, update: if isTenantStaff(shopId)
+          && hasNoSecretFields(request.resource.data)
+          && isValidIdempotencyKey(request.resource.data)
+          && request.resource.data.keys().size() <= 35;
+        allow delete: if isSignedIn() && hasTenantRole(shopId, ['Owner', 'Manager']);
       }
       match /categories/{docId} {
         allow read: if isTenantStaff(shopId);
-        allow create, update, delete: if isSignedIn()
-          && hasTenantRole(shopId, ['Owner', 'Manager', 'Storekeeper'])
-          && hasNoSecretFields(request.resource.data);
+        allow create, update: if isTenantStaff(shopId)
+          && hasNoSecretFields(request.resource.data)
+          && isValidIdempotencyKey(request.resource.data)
+          && request.resource.data.keys().size() <= 30;
+        allow delete: if isSignedIn() && hasTenantRole(shopId, ['Owner', 'Manager', 'Storekeeper']);
       }
 
       // 7-9: Products, batches & immutable stock movements
@@ -184,6 +188,24 @@ service cloud.firestore {
         allow delete: if false;
       }
 
+      // Canonical two-way sync aliases for Web/APK IndexedDB (`vouchers`, `voucher_lines`, `settings`)
+      match /vouchers/{docId} {
+        allow read: if isTenantStaff(shopId);
+        allow create, update: if isTenantStaff(shopId)
+          && hasNoSecretFields(request.resource.data)
+          && isValidIdempotencyKey(request.resource.data)
+          && request.resource.data.keys().size() <= 75;
+        allow delete: if isSignedIn() && hasTenantRole(shopId, ['Owner', 'Manager']);
+      }
+      match /voucher_lines/{docId} {
+        allow read: if isTenantStaff(shopId);
+        allow create, update: if isTenantStaff(shopId)
+          && hasNoSecretFields(request.resource.data)
+          && isValidIdempotencyKey(request.resource.data)
+          && request.resource.data.keys().size() <= 45;
+        allow delete: if false;
+      }
+
       // 13-15: Expenses, cash shifts & held orders
       match /expenses/{docId} {
         allow read: if isTenantStaff(shopId);
@@ -195,9 +217,10 @@ service cloud.firestore {
       }
       match /cash_shifts/{docId} {
         allow read: if isTenantStaff(shopId);
-        allow create, update: if isSignedIn()
-          && hasTenantRole(shopId, ['Owner', 'Manager', 'Cashier'])
-          && hasNoSecretFields(request.resource.data);
+        allow create, update: if isTenantStaff(shopId)
+          && hasNoSecretFields(request.resource.data)
+          && isValidIdempotencyKey(request.resource.data)
+          && request.resource.data.keys().size() <= 40;
         allow delete: if isSignedIn() && hasTenantRole(shopId, ['Owner']);
       }
       match /held_orders/{docId} {
@@ -218,6 +241,14 @@ service cloud.firestore {
         allow update, delete: if false;
       }
       match /shop_settings/{docId} {
+        allow read: if isTenantStaff(shopId);
+        allow create, update: if isTenantStaff(shopId)
+          && hasNoSecretFields(request.resource.data)
+          && isValidIdempotencyKey(request.resource.data)
+          && request.resource.data.keys().size() <= 45;
+        allow delete: if false;
+      }
+      match /settings/{docId} {
         allow read: if isTenantStaff(shopId);
         allow create, update: if isTenantStaff(shopId)
           && hasNoSecretFields(request.resource.data)

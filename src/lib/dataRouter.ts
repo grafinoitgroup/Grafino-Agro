@@ -29,6 +29,7 @@ import {
   idbList,
   idbPut,
   idbSetCacheKey,
+  normalizeShopId,
   resolveActiveShopNamespace,
 } from './offlineDb.ts';
 import {
@@ -122,24 +123,25 @@ export interface RouteContext {
 
 export function resolveDataRoute(overrideSyncEnabled?: boolean): RouteContext {
   const session = readLicenseSession();
-  if (!session || session.mode !== 'licensed' || !session.shopId) {
+  const normalizedShop = session ? normalizeShopId(session.shopId, session.licenseKey) : '';
+  if (!session || session.mode !== 'licensed' || !normalizedShop || normalizedShop === 'local_default') {
     return { target: 'local', shopId: null, reason: 'local_only' };
   }
   const lockCheck = evaluateRemoteSessionLock(session);
   if (lockCheck.blocked) {
-    return { target: 'local', shopId: session.shopId, reason: 'license_locked' };
+    return { target: 'local', shopId: normalizedShop, reason: 'license_locked' };
   }
   const syncEnabled = overrideSyncEnabled !== undefined ? overrideSyncEnabled : Boolean(session.cloudSyncEnabled);
   if (!syncEnabled) {
-    return { target: 'local', shopId: session.shopId, reason: 'sync_disabled' };
+    return { target: 'local', shopId: normalizedShop, reason: 'sync_disabled' };
   }
   if (!isClientFirebaseActive() || !getClientDb()) {
-    return { target: 'local', shopId: session.shopId, reason: 'client_inactive' };
+    return { target: 'local', shopId: normalizedShop, reason: 'client_inactive' };
   }
   if (typeof navigator !== 'undefined' && !navigator.onLine) {
-    return { target: 'local', shopId: session.shopId, reason: 'offline' };
+    return { target: 'local', shopId: normalizedShop, reason: 'offline' };
   }
-  return { target: 'cloud', shopId: session.shopId, reason: 'active' };
+  return { target: 'cloud', shopId: normalizedShop, reason: 'active' };
 }
 
 export interface RoutedWriteResult {

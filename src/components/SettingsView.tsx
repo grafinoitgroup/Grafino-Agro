@@ -44,8 +44,10 @@ import {
   ensureClientAuthSignedIn,
   type FirebaseConnectionTestResult,
   getActiveClientProjectId,
+  getClientAuthUid,
   getLastClientAuthIssue,
   isClientFirebaseActive,
+  normalizeTenantShopId,
   syncAndPruneFirebaseRetention,
   testFirebaseConnection,
 } from '../lib/firebase.ts';
@@ -59,14 +61,20 @@ import {
 } from '../lib/appUpdater.ts';
 import { readLicenseSession, saveLicenseSession } from '../lib/license.ts';
 import {
+  BIDIRECTIONAL_COLLECTIONS,
   buildClientRetentionBundleFromMirror,
   computeRollingCutoffDate,
+  flushSyncOutbox,
+  getLastSyncError,
   getRealtimeSyncStatus,
+  type LastSyncErrorInfo,
   mirrorLocalSnapshotToRealtime,
+  pullAllCollectionsFromCloud,
   pushRealtimeDoc,
   readLocalCloudSyncPrefs,
   readLocalShopProfile,
   readRealtimeCollection,
+  resolveCanonicalSyncShopId,
   saveLocalCloudSyncPrefs,
   saveLocalShopProfile,
 } from '../lib/realtimeSync.ts';
@@ -175,7 +183,43 @@ export function SettingsView({
   const [localCloudPrefs, setLocalCloudPrefs] = useState(() => readLocalCloudSyncPrefs());
   const clientCutoffFallback = computeRollingCutoffDate(6);
   const [clientAuthIssue, setClientAuthIssue] = useState<ClientAuthIssue | null>(() => getLastClientAuthIssue());
+  const [lastSyncErr, setLastSyncErr] = useState<LastSyncErrorInfo | null>(() => getLastSyncError());
+  const [clientUid, setClientUid] = useState<string | null>(() => getClientAuthUid());
   const [copiedField, setCopiedField] = useState<'uid' | 'path' | null>(null);
+
+  useEffect(() => {
+    const syncDiagnostics = () => {
+      setClientAuthIssue(getLastClientAuthIssue());
+      setLastSyncErr(getLastSyncError());
+      setClientUid(getClientAuthUid());
+    };
+    const onSyncErr = (e: Event) => {
+      const detail = (e as CustomEvent<LastSyncErrorInfo | null>).detail ?? getLastSyncError();
+      setLastSyncErr(detail || null);
+      setClientUid(getClientAuthUid());
+    };
+    const onAuthIssue = (e: Event) => {
+      const detail = (e as CustomEvent<ClientAuthIssue | null>).detail ?? getLastClientAuthIssue();
+      setClientAuthIssue(detail || null);
+      setClientUid(getClientAuthUid());
+    };
+    const onDataSynced = () => {
+      setClientUid(getClientAuthUid());
+      setLastSyncErr(getLastSyncError());
+      setLocalCloudPrefs(readLocalCloudSyncPrefs());
+    };
+    syncDiagnostics();
+    window.addEventListener('grafino:sync-error', onSyncErr);
+    window.addEventListener('grafino:client-auth-issue', onAuthIssue);
+    window.addEventListener('grafino:data-synced', onDataSynced);
+    window.addEventListener('grafino:client-firebase-ready', syncDiagnostics);
+    return () => {
+      window.removeEventListener('grafino:sync-error', onSyncErr);
+      window.removeEventListener('grafino:client-auth-issue', onAuthIssue);
+      window.removeEventListener('grafino:data-synced', onDataSynced);
+      window.removeEventListener('grafino:client-firebase-ready', syncDiagnostics);
+    };
+  }, []);
 
   async function handleCheckAppUpdate() {
     setUpdateCheckBusy(true);
@@ -743,10 +787,17 @@ export function SettingsView({
       return;
     }
     setCloudBusy(true);
-    const targetShopId = licenseSession?.shopId?.trim() || syncStatus?.shopId?.trim() || 'default';
+    const targetShopId =
+      resolveCanonicalSyncShopId(licenseSession) ||
+      normalizeTenantShopId(syncStatus?.shopId, licenseSession?.licenseKey) ||
+      'local_default';
     const cutoff = syncStatus?.cutoffDate || computeRollingCutoffDate(6);
     try {
-      const preAuth = await ensureClientAuthSignedIn({ shopId: targetShopId });
+      const preAuth = await ensureClientAuthSignedIn({
+        shopId: targetShopId,
+        licenseKey: licenseSession?.licenseKey,
+      });
+      setClientUid(preAuth.user?.uid || getClientAuthUid());
       if (!preAuth.ok) {
         const issue = preAuth.issue || getLastClientAuthIssue();
         setClientAuthIssue(issue);
@@ -824,18 +875,16 @@ export function SettingsView({
         shop_settings: [{ id: 'primary', data: { ...currentProfile, id: 'primary' } }],
       });
 
-      const result = await syncAndPruneFirebaseRetention(true, normalizedBundle);
+      const result = await syncAndPruneFirebaseRetention(true, { ...normalizedBundle, shopId: targetShopId });
 
-      // Keep shop_settings synced on Client Firebase during manual Sync & Prune
-      if (getRealtimeSyncStatus(licenseSession).live && licenseSession?.shopId) {
-        await pushRealtimeDoc(
-          licenseSession,
-          'shop_settings',
-          'primary',
-          { ...currentProfile },
-          'primary'
-        );
+      // Keep settings & pending outbox synced bidirectionally, then pull fresh remote changes
+      if (getRealtimeSyncStatus(licenseSession).live && targetShopId) {
+        await pushRealtimeDoc(licenseSession, 'shop_settings', 'primary', { ...currentProfile }, 'primary');
+        await pushRealtimeDoc(licenseSession, 'settings', 'primary', { ...currentProfile }, 'primary');
+        await flushSyncOutbox(licenseSession);
+        await pullAllCollectionsFromCloud(licenseSession);
       }
+      setLastSyncErr(getLastSyncError());
 
       const nextPrefs = saveLocalCloudSyncPrefs({
         firebaseEnabled: true,
@@ -1698,9 +1747,23 @@ export function SettingsView({
                   </div>
                 )}
 
+                {lastSyncErr && (
+                  <div className="p-3 rounded-lg border border-rose-200 bg-rose-50 text-rose-950 space-y-1 text-xs">
+                    <div className="font-semibold">
+                      Last Sync Error ({lastSyncErr.op.toUpperCase()} · {lastSyncErr.collection} · {lastSyncErr.code})
+                    </div>
+                    <p className="text-[11px] font-mono break-all text-rose-900">
+                      {lastSyncErr.message}
+                    </p>
+                    <div className="text-[10px] text-rose-800 font-mono break-all">
+                      shopId: {lastSyncErr.shopId || '—'} · uid: {lastSyncErr.uid || 'unsigned'} · {lastSyncErr.ts.slice(0, 19).replace('T', ' ')}
+                    </div>
+                  </div>
+                )}
+
                 {isClientFirebaseActive() ? (
                   <div className="space-y-3 text-xs">
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                       <div className="p-3 rounded-lg bg-slate-50 border border-slate-200">
                         <div className="text-[11px] text-slate-500">Client Project</div>
                         <div className="font-mono font-semibold text-slate-900 mt-0.5 truncate">
@@ -1708,9 +1771,28 @@ export function SettingsView({
                         </div>
                       </div>
                       <div className="p-3 rounded-lg bg-slate-50 border border-slate-200">
-                        <div className="text-[11px] text-slate-500">6-Month Cutoff</div>
-                        <div className="font-mono font-semibold text-slate-900 mt-0.5 tabular-nums">
-                          {syncStatus?.cutoffDate || localCloudPrefs.cutoffDate || clientCutoffFallback}
+                        <div className="text-[11px] text-slate-500">Normalized Shop ID</div>
+                        <div className="font-mono font-semibold text-slate-900 mt-0.5 truncate">
+                          {resolveCanonicalSyncShopId(licenseSession) ||
+                            normalizeTenantShopId(syncStatus?.shopId, licenseSession?.licenseKey) ||
+                            '—'}
+                        </div>
+                      </div>
+                      <div className="p-3 rounded-lg bg-slate-50 border border-slate-200">
+                        <div className="text-[11px] text-slate-500 flex items-center justify-between gap-1">
+                          <span>Client Auth UID</span>
+                          {clientUid && (
+                            <button
+                              type="button"
+                              onClick={() => void copyHelper(clientUid, 'uid')}
+                              className="text-[10px] font-semibold text-emerald-700 hover:underline"
+                            >
+                              {copiedField === 'uid' ? 'Copied' : 'Copy'}
+                            </button>
+                          )}
+                        </div>
+                        <div className="font-mono font-semibold text-slate-900 mt-0.5 truncate" title={clientUid || ''}>
+                          {clientUid || 'Not signed in'}
                         </div>
                       </div>
                       <div className="p-3 rounded-lg bg-slate-50 border border-slate-200">
@@ -1744,23 +1826,28 @@ export function SettingsView({
                             />
                             <span>Enable Rolling 6-Month Cloud Backup</span>
                           </label>
-                          <button
-                            type="button"
-                            disabled={cloudBusy || !canSyncNow}
-                            onClick={handleSyncAndPruneCloud}
-                            className="px-3.5 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
-                          >
-                            <RefreshCw className={`w-3.5 h-3.5 ${cloudBusy ? 'animate-spin' : ''}`} />
-                            <span>{cloudBusy ? 'Syncing...' : 'Sync & Prune Now'}</span>
-                          </button>
+                          <div className="flex items-center gap-3">
+                            <span className="text-[11px] text-slate-500 font-mono tabular-nums">
+                              Cutoff: {syncStatus?.cutoffDate || localCloudPrefs.cutoffDate || clientCutoffFallback}
+                            </span>
+                            <button
+                              type="button"
+                              disabled={cloudBusy || !canSyncNow}
+                              onClick={handleSyncAndPruneCloud}
+                              className="px-3.5 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
+                            >
+                              <RefreshCw className={`w-3.5 h-3.5 ${cloudBusy ? 'animate-spin' : ''}`} />
+                              <span>{cloudBusy ? 'Syncing...' : 'Sync & Prune Now'}</span>
+                            </button>
+                          </div>
                         </div>
                       );
                     })()}
 
                     <p className="text-[11px] text-slate-500 leading-relaxed">
                       {getRealtimeSyncStatus(licenseSession).retentionNote} Collections:{' '}
-                      <code className="font-mono">{getRealtimeSyncStatus(licenseSession).collections.join(', ')}</code>.
-                      {' '}Cloud backup syncs only the last 6 months plus compact <code className="font-mono">account_carryover_checkpoints</code> and prunes older cloud snapshots one-way. Local SQLite history is never deleted, and manual JSON export always includes 100% full history.
+                      <code className="font-mono">{BIDIRECTIONAL_COLLECTIONS.join(', ')}</code>.
+                      {' '}Cloud backup syncs only the last 6 months plus compact <code className="font-mono">account_carryover_checkpoints</code> and prunes older cloud snapshots one-way. Local SQLite/IndexedDB history is never deleted, and manual JSON export always includes 100% full history.
                     </p>
                   </div>
                 ) : (
